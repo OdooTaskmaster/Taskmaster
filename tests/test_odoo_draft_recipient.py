@@ -25,8 +25,10 @@ def test_selected_assignee_requires_assignment_and_own_access(
                                            companies=SimpleNamespace(ids=[3, 1]))
     manager: SimpleNamespace = SimpleNamespace(user=SimpleNamespace(has_group=Mock(return_value=True)))
     recipient: object = object()
-    fresh: Mock = Mock(side_effect=[nullcontext(manager), nullcontext(recipient)])
+    fresh: Mock = Mock(return_value=nullcontext(manager))
     monkeypatch.setattr(gate, "_recipient_environment", fresh)
+    assignee_environment: Mock = Mock(return_value=nullcontext(recipient))
+    monkeypatch.setattr(gate, "_assignee_environment", assignee_environment)
     manager_source: Mock = Mock()
     manager_source.card.return_value = ReadStatus.AVAILABLE, SimpleNamespace(
         assignees=(TaskAssignee(7 if assigned else 8, None),),
@@ -38,9 +40,8 @@ def test_selected_assignee_requires_assignment_and_own_access(
     source: Mock = Mock(side_effect=[manager_source, recipient_source])
     monkeypatch.setattr(gate, "OdooTaskSource", source)
     assert gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7) is expected
-    assert [call.args[1:] for call in fresh.call_args_list] == (
-        [("synthetic", 5, (3, 1)), ("synthetic", 7, (3, 1))] if assigned else [("synthetic", 5, (3, 1))]
-    )
+    assert [call.args[1:] for call in fresh.call_args_list] == [("synthetic", 5, (3, 1))]
+    assert assignee_environment.call_count == int(assigned)
 
 
 @pytest.fixture
@@ -72,8 +73,28 @@ def recipient_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, S
         return SimpleNamespace(card=lambda: (status, object() if status is ReadStatus.AVAILABLE else None))
 
     monkeypatch.setattr(gate, "_recipient_environment", environment)
+    monkeypatch.setattr(gate, "_assignee_environment", environment)
     monkeypatch.setattr(gate, "OdooTaskSource", source)
     return env, card, results
+
+
+def test_assignee_company_scope_is_intersection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the manager's company order but never request a company denied to the recipient."""
+    class Recipient:
+        """Supply a minimal callable Odoo environment; Recipient() has companies 1 and 4."""
+
+        companies: SimpleNamespace = SimpleNamespace(ids=[1, 4])
+        context: dict[str, object] = {}
+
+        def __call__(self, *, context: dict[str, object]) -> SimpleNamespace:
+            return SimpleNamespace(companies=SimpleNamespace(ids=context["allowed_company_ids"]), context=context)
+
+    monkeypatch.setattr(gate, "_recipient_environment", lambda *_args: nullcontext(Recipient()))
+    with gate._assignee_environment(object(), "synthetic", 7, (3, 1)) as scoped:
+        assert scoped.companies.ids == [1]
+    with pytest.raises(gate.ExecutionDenied):
+        with gate._assignee_environment(object(), "synthetic", 7, (3, 2)):
+            pass
 
 
 def test_recipient_list_unknown_and_confirmed_empty(

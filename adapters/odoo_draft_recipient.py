@@ -1,5 +1,7 @@
 """Check a selected draft recipient independently of model output."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,26 @@ else:
 
 if TYPE_CHECKING:
     from odoo.api import Environment
+
+
+@contextmanager
+def _assignee_environment(
+    env: "Environment", database: str, recipient_id: int, companies: tuple[int, ...],
+) -> Iterator["Environment"]:
+    """Yield the assignee context restricted to companies also selected by the manager.
+
+    Reject an empty intersection. Example: _assignee_environment(env, "pilot", 7, (1, 2))
+    yields a non-elevated view limited to the recipient's allowed subset.
+    """
+    with _recipient_environment(env, database, recipient_id) as recipient:
+        allowed: set[int] = set(recipient.companies.ids)
+        selected: list[int] = [company_id for company_id in companies if company_id in allowed]
+        if not selected:
+            raise ExecutionDenied()
+        scoped: Environment = recipient(context={**recipient.context, "allowed_company_ids": selected})
+        if tuple(scoped.companies.ids) != tuple(selected):
+            raise ExecutionDenied()
+        yield scoped
 
 
 def list_draft_recipients(
@@ -49,7 +71,7 @@ def list_draft_recipients(
             candidates: list[TaskAssignee] = []
             for assignee in card.assignees:
                 try:
-                    with _recipient_environment(env, database, assignee.user_id, companies) as recipient:
+                    with _assignee_environment(env, database, assignee.user_id, companies) as recipient:
                         recipient_status, visible = OdooTaskSource(
                             recipient, project_id=project_id, task_id=task_id, timezone=UTC,
                         ).card()
@@ -71,7 +93,8 @@ def list_draft_recipients(
 def can_address_assignee(env: "Environment", *, project_id: int, task_id: int, recipient_id: int) -> bool:
     """Check the manager's selected assignee, not the audience of a future comment.
 
-    Use a fresh, non-elevated view for each actor in the selected companies.
+    Use fresh non-elevated views; restrict the assignee to the intersection of
+    their allowed companies and the manager's selected companies.
     Example: can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
     returns False if the assignment or either actor's access is unavailable.
     This is a prerequisite, not a policy for choosing recipients or publishing.
@@ -93,7 +116,7 @@ def can_address_assignee(env: "Environment", *, project_id: int, task_id: int, r
                 assignee.user_id == recipient_id for assignee in (card.assignees or ())
             ):
                 return False
-        with _recipient_environment(env, database, recipient_id, companies) as recipient:
+        with _assignee_environment(env, database, recipient_id, companies) as recipient:
             status, visible = OdooTaskSource(recipient, project_id=project_id, task_id=task_id, timezone=UTC).card()
             return status is ReadStatus.AVAILABLE and visible is not None
     except (AccessError, MissingError, ExecutionDenied):
