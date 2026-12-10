@@ -89,13 +89,16 @@
                         <section class="risk-list-header risk-analysis">
                             <div>
                                 <h2>Получатель будущего сообщения</h2>
-                                <p>Доступны только видимые вам исполнители с доступом к задаче. Список может быть неполным.</p>
+                                <p>Доступны только видимые вам исполнители с доступом к задаче.
+                                    <t t-if="not recipients_complete">Список может быть неполным.</t>
+                                </p>
                                 <p t-if="recipients is None">Не удалось определить доступных исполнителей. Выбор недоступен.</p>
                                 <p t-elif="not recipients">Нет доступных для выбора исполнителей.</p>
                                 <form t-else="" method="post" t-att-action="recipient_url" class="risk-analysis-form">
                                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                     <input type="hidden" name="result_id" t-att-value="analysis_result_id"/>
                                     <input type="hidden" name="expanded" t-att-value="analysis_expanded"/>
+                                    <input t-if="dialogue_id" type="hidden" name="dialogue_id" t-att-value="dialogue_id"/>
                                     <label for="risk-recipient">Исполнитель</label>
                                     <select id="risk-recipient" name="recipient_id" required="required">
                                         <option value="">Выберите исполнителя</option>
@@ -106,7 +109,8 @@
                                     <button class="risk-button" type="submit">Сохранить выбор</button>
                                 </form>
                                 <p id="risk-recipient-status" role="status">
-                                    <t t-if="recipient_error">Получатель недоступен или его доступ изменился. Выберите исполнителя снова.</t>
+                                    <t t-if="recipient_check_failed and recipients is not None">Не удалось проверить получателя. Повторите попытку позже.</t>
+                                    <t t-elif="recipient_error and recipients is not None">Получатель недоступен или его доступ изменился. Выберите исполнителя снова.</t>
                                     <t t-elif="selected_recipient">Получатель выбран для этой карточки в текущем сеансе.</t>
                                 </p>
                                 <p>Создание и отправка сообщения пока недоступны. Выбор не переносится между сеансами.</p>

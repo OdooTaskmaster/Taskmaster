@@ -44,13 +44,18 @@ test("unrelated page needs no form", () => {
 test("choosing a recipient saves in place and reports only confirmed success", async () => {
     const button = { hidden: false };
     const status = { textContent: "" };
-    const form = { action: "/recipient", querySelector: () => button, addEventListener() {} };
+    let submit;
+    const form = {
+        action: "/recipient",
+        querySelector: () => button,
+        addEventListener: (event, handler) => { if (event === "submit") submit = handler; },
+    };
     let change;
     const recipient = {
         value: "", disabled: false, options: [{}], form,
         addEventListener: (_, handler) => { change = handler; },
     };
-    let reply;
+    let reply, reject;
     let requests = 0;
     runInNewContext(script, {
         document: { getElementById: (id) => ({ "risk-recipient": recipient, "risk-recipient-status": status })[id] },
@@ -67,10 +72,17 @@ test("choosing a recipient saves in place and reports only confirmed success", a
             assert.equal(options.body.get("autosave"), "1");
             assert.equal(options.body.get("recipient_id"), "11");
             assert.equal(options.body.get("csrf_token"), "token");
-            return new Promise((resolve) => { reply = resolve; });
+            return new Promise((resolve, rejectRequest) => {
+                reply = resolve;
+                reject = rejectRequest;
+            });
         },
     });
     assert.equal(button.hidden, true);
+    assert.equal(recipient.options[0].disabled, true);
+    let prevented = false;
+    submit({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
     await change();
     assert.equal(requests, 0);
     recipient.value = "11";
@@ -90,6 +102,13 @@ test("choosing a recipient saves in place and reports only confirmed success", a
     assert.match(status.textContent, /Получатель недоступен/);
     assert.equal(recipient.value, "");
     assert.equal(recipient.disabled, false);
+    recipient.value = "11";
+    const offline = change();
+    reject(new TypeError("Network failure"));
+    await offline;
+    assert.match(status.textContent, /Не удалось подтвердить сохранение/);
+    assert.equal(recipient.value, "");
+    assert.equal(recipient.disabled, false);
 });
 
 test("answer precedes collapsed history and visible dates are formatted", () => {
@@ -104,10 +123,22 @@ test("answer precedes collapsed history and visible dates are formatted", () => 
 
 test("recipient choice warns about incomplete visibility without implying publication", () => {
     const detail = readFileSync(join(__dirname, "../views/risk_detail.xml"), "utf8");
-    assert.match(detail, /Список может быть неполным/);
+    assert.match(detail, /<t t-if="not recipients_complete">Список может быть неполным/);
     assert.match(detail, /t-if="recipients is None"/);
     assert.match(detail, /t-elif="not recipients"/);
     assert.match(detail, /t-foreach="recipients"/);
     assert.match(detail, /Создание и отправка сообщения пока недоступны/);
     assert.doesNotMatch(detail, /Проверить получателя/);
+});
+
+test("recipient form carries its CSRF token, saved result and open dialogue", () => {
+    const detail = readFileSync(join(__dirname, "../views/risk_detail.xml"), "utf8");
+    const form = detail.match(/<form\b[^>]*t-att-action="recipient_url"[^>]*>[\s\S]*?<\/form>/)?.[0];
+    assert.ok(form);
+    assert.match(form, /method="post"/);
+    assert.match(form, /name="csrf_token" t-att-value="request\.csrf_token\(\)"/);
+    assert.match(form, /name="result_id" t-att-value="analysis_result_id"/);
+    assert.match(form, /name="expanded" t-att-value="analysis_expanded"/);
+    assert.match(form, /name="dialogue_id" t-att-value="dialogue_id"/);
+    assert.match(form, /id="risk-recipient" name="recipient_id"/);
 });

@@ -77,25 +77,40 @@ def can_address_assignee(env: "Environment", *, project_id: int, task_id: int, r
     returns False if the assignment or either actor's access is unavailable.
     This is a prerequisite, not a policy for choosing recipients or publishing.
     """
+    return check_draft_recipient(env, project_id=project_id, task_id=task_id, recipient_id=recipient_id) is ReadStatus.AVAILABLE
+
+
+def check_draft_recipient(env: "Environment", *, project_id: int, task_id: int, recipient_id: int) -> ReadStatus:
+    """Recheck an assigned recipient and distinguish denied access from a failed read.
+
+    Use the manager's environment and the IDs of the project, task and selected user.
+    Example: check_draft_recipient(env, project_id=4, task_id=9, recipient_id=7).
+    """
     from odoo.exceptions import AccessError, MissingError  # noqa: PLC0415
 
     if env.su or any(type(value) is not int or value <= 0 for value in (project_id, task_id, recipient_id)):
-        return False
+        return ReadStatus.UNAVAILABLE
     try:
         database: str = env.cr.dbname
         companies: tuple[int, ...] = tuple(env.companies.ids)
         if not companies:
-            return False
+            return ReadStatus.UNAVAILABLE
         with _recipient_environment(env, database, env.uid, companies) as manager:
             if not manager.user.has_group("project.group_project_manager"):
-                return False
+                return ReadStatus.UNAVAILABLE
             status, card = OdooTaskSource(manager, project_id=project_id, task_id=task_id, timezone=UTC).card()
-            if status is not ReadStatus.AVAILABLE or card is None or not any(
-                assignee.user_id == recipient_id for assignee in (card.assignees or ())
-            ):
-                return False
+            if status is not ReadStatus.AVAILABLE:
+                return status
+            if card is None:
+                return ReadStatus.FAILED
+            if not any(assignee.user_id == recipient_id for assignee in (card.assignees or ())):
+                return ReadStatus.UNAVAILABLE
         with _recipient_environment(env, database, recipient_id) as recipient:
             status, visible = OdooTaskSource(recipient, project_id=project_id, task_id=task_id, timezone=UTC).card()
-            return status is ReadStatus.AVAILABLE and visible is not None
+            if status is ReadStatus.AVAILABLE and visible is None:
+                return ReadStatus.FAILED
+            return status
     except (AccessError, MissingError, ExecutionDenied):
-        return False
+        return ReadStatus.UNAVAILABLE
+    except Exception:  # noqa: BLE001
+        return ReadStatus.FAILED

@@ -68,6 +68,8 @@ def recipient_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, S
     def source(actor: SimpleNamespace, **_kwargs: object) -> object:
         if actor.uid == 5:
             status: object = results.get(5, ReadStatus.AVAILABLE)
+            if isinstance(status, Exception):
+                raise status
             return SimpleNamespace(card=lambda: (status, card if status is ReadStatus.AVAILABLE else None))
         status: object = results.get(actor.uid, ReadStatus.AVAILABLE)
         return SimpleNamespace(card=lambda: (status, object() if status is ReadStatus.AVAILABLE else None))
@@ -171,6 +173,18 @@ def test_selection_rechecks_assignment_and_access(
     assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
     results[7] = ReadStatus.AVAILABLE
     card.assignees = ()
+    assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
+
+
+@pytest.mark.parametrize("user_id", [5, 7])
+def test_selection_reports_unexpected_read_failure(
+    recipient_setup: tuple[SimpleNamespace, SimpleNamespace, dict[int, object]], user_id: int,
+) -> None:
+    """Fail closed when either actor's task read raises unexpectedly."""
+    env, card, results = recipient_setup
+    card.assignees = (TaskAssignee(7, None),)
+    results[user_id] = RuntimeError("sensitive")
+    assert gate.check_draft_recipient(env, project_id=4, task_id=9, recipient_id=7) is ReadStatus.FAILED
     assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
 
 
