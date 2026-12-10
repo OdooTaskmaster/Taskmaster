@@ -17,6 +17,7 @@ from odoo.http import Controller, Response, request, route
 from odoo.tools import config
 
 from ..adapters.odoo_background import queue_name
+from ..adapters.odoo_draft_recipient import can_address_assignee, list_draft_recipients
 from ..adapters.odoo_risk_analysis import PrepareStatus, PreparedRiskAnalysis, prepare_risk_analysis
 from ..adapters.openai_compatible import OpenAICompatibleModelAdapter
 from ..adapters.settings import load_settings
@@ -37,7 +38,7 @@ from ..application.risk_analysis_signal import RiskSignal
 from ..application.task_read_plan import ReadBudget
 from ..application.risk_summary import ProjectRiskSummary, SummaryRow, SummaryStatus, build_project_risk_summary
 from ..application.summary_store import SavedSummary
-from ..application.task_read_tools import ReadStatus, TaskCard
+from ..application.task_read_tools import ReadStatus, TaskAssignee, TaskCard
 
 if TYPE_CHECKING:
     from odoo.api import Environment
@@ -287,8 +288,16 @@ class SummaryController(Controller):
         return self._show_risk_detail(project_id, task_id, result_id, expanded,
                                       question=question.strip(), dialogue_id=dialogue_id)
 
+    @route(_DETAIL + "/recipient", type="http", auth="user", methods=["POST"], csrf=True)
+    def select_recipient(self, project_id: int, task_id: int, result_id: str = "", expanded: str = "",
+                         recipient_id: str = "", autosave: str = "", **_form: str) -> Response:
+        """Save a rechecked recipient for this card in the session, without creating a message."""
+        return self._show_risk_detail(project_id, task_id, result_id, expanded,
+                                      recipient_choice=recipient_id, recipient_autosave=autosave == "1")
+
     def _show_risk_detail(self, project_id: int, task_id: int, result_id: str, expanded: str,
-                          *, question: str | None = None, dialogue_id: str = "", recover_dialogue: bool = False) -> Response:
+                          *, question: str | None = None, dialogue_id: str = "", recover_dialogue: bool = False,
+                          recipient_choice: str | None = None, recipient_autosave: bool = False) -> Response:
         """Render an authorized card, optionally with a freshly checked analysis."""
         def not_found() -> Response:
             """Return the same private 404 for missing and inaccessible cards."""
@@ -319,6 +328,39 @@ class SummaryController(Controller):
         except StateStoreError:
             _LOGGER.warning("Could not read or authorize the saved risk detail.")
             return not_found()
+
+        recipient_status: ReadStatus
+        recipients: tuple[TaskAssignee, ...] | None
+        recipients_complete: bool
+        recipient_status, recipients, recipients_complete = list_draft_recipients(
+            env, project_id=project_id, task_id=task_id,
+        )
+        scope: list[object] = [env.uid, project_id, task_id, result_id]
+        saved_recipient: object = request.session.get("taskmaster_recipient")
+        selected_recipient: int | None = None
+        recipient_error: bool = False
+        choice: object = recipient_choice
+        if recipient_choice is None and isinstance(saved_recipient, list) and len(saved_recipient) == 5:
+            if saved_recipient[:4] == scope:
+                choice = str(saved_recipient[4])
+        if choice is not None:
+            if isinstance(choice, str) and choice.isascii() and choice.isdecimal() and len(choice) <= 10:
+                candidate: int = int(choice)
+                if (0 < candidate <= _MAX_ODOO_ID and recipient_status is ReadStatus.AVAILABLE
+                        and recipients is not None and any(person.user_id == candidate for person in recipients)
+                        and can_address_assignee(env, project_id=project_id, task_id=task_id, recipient_id=candidate)):
+                    selected_recipient = candidate
+            if selected_recipient is None:
+                if recipient_choice is not None or (
+                    isinstance(saved_recipient, list) and saved_recipient[:4] == scope
+                ):
+                    request.session.pop("taskmaster_recipient", None)
+                recipient_error = recipient_choice is not None
+            elif recipient_choice is not None:
+                request.session["taskmaster_recipient"] = [*scope, selected_recipient]
+
+        if recipient_autosave:
+            return request.make_response("", status=409 if recipient_error else 204, headers=_HEADERS)
 
         summary_query: str = urlencode({
             "project_id": project_id, "result_id": saved.result_id, "expanded": "1" if expanded == "1" else "0",
@@ -500,6 +542,10 @@ class SummaryController(Controller):
             "analysis_question": question if question is not None else (visible_turns[-1][0] if visible_turns else ""),
             "display_date": _display_date,
             "dialogue_recovery_url": recovery_url,
+            "recipients": recipients if recipient_status is ReadStatus.AVAILABLE else None,
+            "recipients_complete": recipients_complete, "selected_recipient": selected_recipient,
+            "recipient_error": recipient_error,
+            "recipient_url": f"{_MENU}/{project_id}/tasks/{task_id}/recipient",
         }, headers=_HEADERS, lazy=False)
 
     @route(_MENU + "/generate", type="http", auth="user", methods=["POST"], csrf=True)

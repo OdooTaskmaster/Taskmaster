@@ -45,7 +45,7 @@ def controller(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Modu
                              _get_company_ids=lambda: [1, 3]),
     )
     request: SimpleNamespace = SimpleNamespace(
-        env=env, cookies={},
+        env=env, cookies={}, session={},
         update_context=Mock(side_effect=env.context.update),
         make_json_response=Mock(side_effect=lambda data, **options: (data, options)),
         make_response=Mock(side_effect=lambda body, **options: (body, options)),
@@ -201,6 +201,68 @@ def test_detail_reads_exact_result_and_separates_changed_deadline(risk_case: Sim
     assert back.path == "/taskmaster/risk-summary"
     assert parse_qs(back.query) == query | {"project_id": ["4"]}
     assert dict(options["headers"])["Cache-Control"] == "private, no-store"
+
+
+def test_recipient_choice_is_scoped_and_revalidated(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Save only an authorized selection and discard it when access changes."""
+    candidates: tuple[object, ...] = (controller.TaskAssignee(11, "Исполнитель"),)
+    listing: Mock = Mock(return_value=(controller.ReadStatus.AVAILABLE, candidates, False))
+    check: Mock = Mock(return_value=True)
+    monkeypatch.setattr(controller, "list_draft_recipients", listing)
+    monkeypatch.setattr(controller, "can_address_assignee", check)
+    args: dict[str, object] = {"project_id": 4, "task_id": 9, "result_id": risk_case.saved.result_id}
+    _, detail, _ = risk_case.routes.select_recipient(**args, recipient_id="11")
+    assert detail["selected_recipient"] == 11 and not detail["recipients_complete"]
+    assert controller.request.session["taskmaster_recipient"] == [7, 4, 9, risk_case.saved.result_id, 11]
+    _, detail, _ = risk_case.routes.risk_detail(**args)
+    assert detail["selected_recipient"] == 11
+    _, other, _ = risk_case.routes.risk_detail(4, 10, result_id=risk_case.saved.result_id)
+    assert other["selected_recipient"] is None
+    _, other, _ = risk_case.routes.risk_detail(4, 9, result_id=risk_case.latest.result_id)
+    assert other["selected_recipient"] is None
+    check.return_value = False
+    _, detail, _ = risk_case.routes.risk_detail(**args)
+    assert detail["selected_recipient"] is None and "taskmaster_recipient" not in controller.request.session
+    check.reset_mock()
+    _, detail, _ = risk_case.routes.select_recipient(**args, recipient_id="12")
+    assert detail["recipient_error"] and detail["selected_recipient"] is None
+    check.assert_not_called()
+    listing.return_value = (controller.ReadStatus.UNAVAILABLE, None, False)
+    _, detail, _ = risk_case.routes.select_recipient(**args, recipient_id="11")
+    assert detail["recipient_error"] and detail["recipients"] is None
+    assert "taskmaster_recipient" not in controller.request.session
+
+
+def test_recipient_autosave_returns_status_without_rendering(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return success only when the session selection passed the server checks."""
+    candidates: tuple[object, ...] = (controller.TaskAssignee(11, "Исполнитель"),)
+    monkeypatch.setattr(controller, "list_draft_recipients", Mock(
+        return_value=(controller.ReadStatus.AVAILABLE, candidates, False),
+    ))
+    monkeypatch.setattr(controller, "can_address_assignee", Mock(return_value=True))
+    result_id: str = risk_case.saved.result_id
+    response = risk_case.routes.select_recipient(4, 9, result_id=result_id, recipient_id="11", autosave="1")
+    assert response[1]["status"] == 204
+    assert controller.request.session["taskmaster_recipient"] == [7, 4, 9, result_id, 11]
+    response = risk_case.routes.select_recipient(4, 9, result_id=result_id, recipient_id="12", autosave="1")
+    assert response[1]["status"] == 409
+    assert "taskmaster_recipient" not in controller.request.session
+
+
+def test_recipient_selection_requires_authorized_saved_card(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject a forged card before reading candidates or changing the session."""
+    listing: Mock = Mock()
+    monkeypatch.setattr(controller, "list_draft_recipients", listing)
+    response = risk_case.routes.select_recipient(4, 12, result_id=risk_case.saved.result_id, recipient_id="11")
+    assert response[1]["status"] == 404
+    listing.assert_not_called()
+    assert not controller.request.session
 
 
 def test_analysis_route_is_opt_in_and_withholds_denied_output(

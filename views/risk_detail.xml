@@ -5,7 +5,7 @@
         <t t-set="head">
             <meta name="viewport" content="width=device-width, initial-scale=1"/>
             <link rel="stylesheet" t-att-href="stylesheet"/>
-            <script defer="defer" src="/taskmaster/static/src/js/risk_detail.js?v=2"></script>
+            <script defer="defer" src="/taskmaster/static/src/js/risk_detail.js?v=3"></script>
         </t>
         <t t-call="web.layout">
             <main class="risk-workspace">
@@ -84,6 +84,32 @@
                                     <span t-else="">Недоступно</span>
                                 </p>
                                 <p>Изменения после проверки не меняют сохранённые основания риска.</p>
+                            </div>
+                        </section>
+                        <section class="risk-list-header risk-analysis">
+                            <div>
+                                <h2>Получатель будущего сообщения</h2>
+                                <p>Доступны только видимые вам исполнители с доступом к задаче. Список может быть неполным.</p>
+                                <p t-if="recipients is None">Не удалось определить доступных исполнителей. Выбор недоступен.</p>
+                                <p t-elif="not recipients">Нет доступных для выбора исполнителей.</p>
+                                <form t-else="" method="post" t-att-action="recipient_url" class="risk-analysis-form">
+                                    <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                                    <input type="hidden" name="result_id" t-att-value="analysis_result_id"/>
+                                    <input type="hidden" name="expanded" t-att-value="analysis_expanded"/>
+                                    <label for="risk-recipient">Исполнитель</label>
+                                    <select id="risk-recipient" name="recipient_id" required="required">
+                                        <option value="">Выберите исполнителя</option>
+                                        <option t-foreach="recipients" t-as="person" t-att-value="person.user_id"
+                                                t-att-selected="'selected' if person.user_id == selected_recipient else None"
+                                                t-out="person.name or 'Имя недоступно'"/>
+                                    </select>
+                                    <button class="risk-button" type="submit">Сохранить выбор</button>
+                                </form>
+                                <p id="risk-recipient-status" role="status">
+                                    <t t-if="recipient_error">Получатель недоступен или его доступ изменился. Выберите исполнителя снова.</t>
+                                    <t t-elif="selected_recipient">Получатель выбран для этой карточки в текущем сеансе.</t>
+                                </p>
+                                <p>Создание и отправка сообщения пока недоступны. Выбор не переносится между сеансами.</p>
                             </div>
                         </section>
                         <section t-if="analysis_enabled" class="risk-list-header risk-analysis">
