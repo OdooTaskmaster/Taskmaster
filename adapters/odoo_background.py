@@ -161,7 +161,7 @@ class OdooSummaryRunner:
                 raise _execution_denied()
             checked_at: datetime = self._clock()
             summary: core.ProjectRiskSummary = core.build_project_risk_summary(
-                lambda: read_summary_tasks(recipient, operation.project_id),
+                lambda: read_summary_tasks(recipient, operation.project_id, checked_at=checked_at, project_timezone=timezone),
                 checked_at=checked_at, project_timezone=timezone,
             )
             if summary.status is core.SummaryStatus.FAILED:

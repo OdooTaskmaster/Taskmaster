@@ -89,7 +89,7 @@ def test_sync_summary_saves_the_calendar_it_uses(
     monkeypatch.setattr(controller, "readable_projects", lambda _env, _project: (
         SimpleNamespace(taskmaster_morning_timezone=setting)
     ))
-    monkeypatch.setattr(controller, "read_summary_tasks", lambda _env, _project: ())
+    monkeypatch.setattr(controller, "read_summary_tasks", lambda _env, _project, **_kwargs: ())
     build = Mock(wraps=controller.build_project_risk_summary)
     monkeypatch.setattr(controller, "build_project_risk_summary", build)
     controller.request.redirect = Mock(side_effect=lambda url, **_options: SimpleNamespace(location=url, headers={}))

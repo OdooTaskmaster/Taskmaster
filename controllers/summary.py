@@ -609,7 +609,7 @@ class SummaryController(Controller):
         try:
             checked_at: datetime = datetime.now(UTC)
             summary: ProjectRiskSummary = build_project_risk_summary(
-                lambda: read_summary_tasks(env, selected),
+                lambda: read_summary_tasks(env, selected, checked_at=checked_at, project_timezone=zone),
                 checked_at=checked_at, project_timezone=zone,
             )
             if summary.status is SummaryStatus.FAILED:

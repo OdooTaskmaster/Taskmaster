@@ -1,10 +1,12 @@
 """Read current Odoo task facts for an on-demand risk summary."""
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING
 
 from ._core import risk_summary as core
 from .odoo_summary_access import _FIELDS
+from .odoo_summary_activity import Activity, read_summary_activity
 from .odoo_task_reader import _read_task_projection, readable_projects
 
 if TYPE_CHECKING:
@@ -12,11 +14,13 @@ if TYPE_CHECKING:
     from odoo.orm.models import BaseModel
 
 
-def read_summary_tasks(env: "Environment", project_id: int) -> tuple[core.SummaryTask, ...]:
+def read_summary_tasks(env: "Environment", project_id: int, *, checked_at: datetime | None = None,
+                       project_timezone: tzinfo = UTC) -> tuple[core.SummaryTask, ...]:
     """Return normalized visible task facts or raise a neutral read error.
 
-    Do not assert completeness of activity history. Verify whether a seemingly
-    empty assignment relation is actually empty before passing it to RR-03.
+    With a check instant, use observed activity without asserting completeness.
+    Without it, read only task fields (fixture counting). Verify whether a
+    seemingly empty assignment relation is actually empty for RR-03.
     Example: read_summary_tasks(env, 4) returns () for a readable empty project.
     """
     from odoo.exceptions import AccessError, MissingError  # noqa: PLC0415
@@ -90,4 +94,13 @@ def read_summary_tasks(env: "Environment", project_id: int) -> tuple[core.Summar
                                       deadline, value is False or deadline is not None),
             assignees,
         ))
-    return tuple(snapshots)
+    if checked_at is None:
+        return tuple(snapshots)
+    activity: dict[int, Activity] = read_summary_activity(
+        env, project_id,
+        tuple(task.task_id for task in snapshots if core.task_is_open(task.snapshot.active, task.snapshot.is_closed) is True),
+        checked_at=checked_at, project_timezone=project_timezone,
+    )
+    return tuple(replace(task, movement=activity[task.task_id][0], timesheets=activity[task.task_id][1],
+                         activity_proof=activity[task.task_id][2]) if task.task_id in activity else task
+                 for task in snapshots)

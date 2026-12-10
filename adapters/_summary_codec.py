@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from datetime import date, datetime
 import json
+import re
 from typing import Any
 
 from ._core import StateStoreError, risk_summary as core
@@ -38,6 +39,14 @@ def _validate(summary: core.ProjectRiskSummary) -> None:
             raise StateStoreError()
     if sources is None and users:
         raise StateStoreError()
+    source_ids: set[int] = set(sources or ())
+    activity: tuple[tuple[int, str], ...] = summary.source_activity
+    activity_ids: set[int] = set()
+    for task_id, proof in activity:
+        if (type(task_id) is not int or task_id not in source_ids or task_id in activity_ids
+                or not isinstance(proof, str) or re.fullmatch(r"[0-9a-f]{64}", proof) is None):
+            raise StateStoreError()
+        activity_ids.add(task_id)
     seen: set[int] = set()
     for row in summary.rows:
         if (type(row.task_id) is not int or row.task_id <= 0 or row.task_id in seen
@@ -95,7 +104,7 @@ def _validate(summary: core.ProjectRiskSummary) -> None:
 def encode_summary(summary: core.ProjectRiskSummary) -> str:
     """Return JSON preserving date precision, rule types and display fields.
 
-    Example: encode_summary(result) returns a version-1 JSON string.
+    Example: encode_summary(result) returns a version-1 JSON string without activity evidence.
     """
     _validate(summary)
     rows: list[dict[str, Any]] = []
@@ -109,11 +118,15 @@ def encode_summary(summary: core.ProjectRiskSummary) -> str:
         )
         value["reasons"] = [{"rule_id": reason.rule_id, **asdict(reason)} for reason in row.reasons]
         rows.append(value)
-    return json.dumps({
+    document: dict[str, Any] = {
         "version": 1, "status": summary.status.value, "rows": rows,
         "checked_rules": summary.checked_rules, "unchecked_rules": summary.unchecked_rules,
         "source_task_ids": summary.source_task_ids, "source_assignee_ids": summary.source_assignee_ids,
-    }, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    }
+    if summary.source_activity:
+        # Older code must reject rather than accidentally skip authorization.
+        document.update(version=2, source_activity=summary.source_activity)
+    return json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
 def decode_summary(payload: str) -> core.ProjectRiskSummary:
@@ -123,7 +136,16 @@ def decode_summary(payload: str) -> core.ProjectRiskSummary:
     """
     try:
         data: dict[str, Any] = json.loads(payload)
-        if type(data["version"]) is not int or data["version"] != 1:
+        version: int = data["version"]
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError
+        activity: tuple[tuple[int, str], ...] = ()
+        if version == 2:
+            items: object = data["source_activity"]
+            if not isinstance(items, list) or not items or any(not isinstance(item, list) or len(item) != 2 for item in items):
+                raise ValueError
+            activity = tuple((item[0], item[1]) for item in items)
+        elif "source_activity" in data:
             raise ValueError
         rows: list[core.SummaryRow] = []
         factories: dict[str, type] = {
@@ -169,7 +191,7 @@ def decode_summary(payload: str) -> core.ProjectRiskSummary:
         sources: list[int] | None = data.get("source_task_ids")
         summary: core.ProjectRiskSummary = core.ProjectRiskSummary(
             core.SummaryStatus(data["status"]), tuple(rows), tuple(data["checked_rules"]), tuple(data["unchecked_rules"]),
-            None if sources is None else tuple(sources), tuple(data.get("source_assignee_ids", ())),
+            None if sources is None else tuple(sources), tuple(data.get("source_assignee_ids", ())), activity,
         )
         _validate(summary)
         return summary
