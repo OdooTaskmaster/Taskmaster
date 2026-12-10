@@ -67,7 +67,8 @@ class SummaryTask:
 
     Supply a positive Odoo task ID, visible name, deadline snapshot, and
     assignments (None if unknown, () if confirmed empty). Unknown histories
-    default to incomplete; pass timesheets=None only when not applicable.
+    default to incomplete; pass timesheets=None only when not applicable. Set
+    activity_proof only when the server can reauthorize every supplied event.
     Example: SummaryTask(9, "Demo", DeadlineTaskSnapshot(True, False, None), ())
     returns a snapshot of an open task with no deadline or assignee.
     """
@@ -80,6 +81,7 @@ class SummaryTask:
     comments: ActivitySource = _UNKNOWN_HISTORY
     timesheets: ActivitySource | None = _UNKNOWN_HISTORY
     created_at: datetime | None = None
+    activity_proof: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +125,7 @@ class ProjectRiskSummary:
 
     Source IDs are private authorization metadata, not presentation fields.
     None means the provenance is insufficient for serving a persisted result.
+    Source activity pairs bind task IDs to replayable activity fingerprints.
     """
 
     status: SummaryStatus
@@ -131,6 +134,7 @@ class ProjectRiskSummary:
     unchecked_rules: tuple[str, ...]
     source_task_ids: tuple[int, ...] | None = None
     source_assignee_ids: tuple[int, ...] = ()
+    source_activity: tuple[tuple[int, str], ...] = ()
 
     @property
     def user_message(self) -> str | None:
@@ -221,6 +225,7 @@ def build_project_risk_summary(
     seen: set[int] = set()
     unchecked: set[str] = set()
     assignees: set[int] = set()
+    activity: dict[int, str] = {}
     verifiable: bool = True
     rows: list[SummaryRow] = []
     try:
@@ -236,9 +241,10 @@ def build_project_risk_summary(
                 continue
 
             assignees.update(user.user_id for user in task.assignees or ())
-            # Current snapshots carry activity facts but not the access references behind them.
-            if any(source and (source.complete or source.latest_at is not None)
-                   for source in (task.movement, task.comments, task.timesheets)):
+            if task.activity_proof is not None:
+                activity[task.task_id] = task.activity_proof
+            elif any(source and (source.complete or source.latest_at is not None)
+                     for source in (task.movement, task.comments, task.timesheets)):
                 verifiable = False
 
             outcomes: tuple[RiskReason, ...] = _evaluate_task(task, checked_at, project_timezone)
@@ -268,4 +274,5 @@ def build_project_risk_summary(
         status, tuple(rows), tuple(rule for rule in _RULES if rule not in unchecked),
         tuple(rule for rule in _RULES if rule in unchecked),
         tuple(sorted(seen)) if verifiable else None, tuple(sorted(assignees)) if verifiable else (),
+        tuple(sorted(activity.items())) if verifiable else (),
     )
