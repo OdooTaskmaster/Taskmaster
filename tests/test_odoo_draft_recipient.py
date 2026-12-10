@@ -67,7 +67,10 @@ def recipient_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, S
 
     def source(actor: SimpleNamespace, **_kwargs: object) -> object:
         if actor.uid == 5:
-            return SimpleNamespace(card=lambda: (ReadStatus.AVAILABLE, card))
+            status: object = results.get(5, ReadStatus.AVAILABLE)
+            if isinstance(status, Exception):
+                raise status
+            return SimpleNamespace(card=lambda: (status, card if status is ReadStatus.AVAILABLE else None))
         status: object = results.get(actor.uid, ReadStatus.AVAILABLE)
         return SimpleNamespace(card=lambda: (status, object() if status is ReadStatus.AVAILABLE else None))
 
@@ -84,6 +87,52 @@ def test_recipient_list_unknown_and_confirmed_empty(
     assert gate.list_draft_recipients(env, project_id=4, task_id=9) == (ReadStatus.UNAVAILABLE, None, False)
     card.assignees, card.assignees_complete = (), True
     assert gate.list_draft_recipients(env, project_id=4, task_id=9) == (ReadStatus.AVAILABLE, (), True)
+    card.assignees_complete = False
+    assert gate.list_draft_recipients(env, project_id=4, task_id=9) == (ReadStatus.AVAILABLE, (), False)
+
+
+@pytest.mark.parametrize("status", [ReadStatus.UNAVAILABLE, ReadStatus.FAILED])
+def test_manager_card_failure_suppresses_list_and_selection(
+    recipient_setup: tuple[SimpleNamespace, SimpleNamespace, dict[int, object]], status: ReadStatus,
+) -> None:
+    """Fail closed when the manager's scoped task card cannot be read."""
+    env, card, results = recipient_setup
+    card.assignees = (TaskAssignee(7, "One"),)
+    results[5] = status
+    assert gate.list_draft_recipients(env, project_id=4, task_id=9) == (status, None, False)
+    assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
+
+
+@pytest.mark.parametrize("error", [PermissionError, LookupError])
+def test_recipient_access_exception_excludes_only_that_assignee(
+    recipient_setup: tuple[SimpleNamespace, SimpleNamespace, dict[int, object]], error: type[Exception],
+) -> None:
+    """Exclude an inaccessible assignee while retaining another authorized candidate."""
+    env, card, results = recipient_setup
+    card.assignees = (TaskAssignee(7, "One"), TaskAssignee(8, "Two"))
+    results[8] = error()
+    assert gate.list_draft_recipients(env, project_id=4, task_id=9) == (
+        ReadStatus.AVAILABLE, (TaskAssignee(7, "One"),), False,
+    )
+    assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=8)
+
+
+@pytest.mark.parametrize("selection", [False, True])
+def test_manager_and_recipient_read_the_same_scope(
+    recipient_setup: tuple[SimpleNamespace, SimpleNamespace, dict[int, object]],
+    monkeypatch: pytest.MonkeyPatch, selection: bool,
+) -> None:
+    """Keep both actors scoped to the requested project and task for either operation."""
+    env, card, _ = recipient_setup
+    card.assignees = (TaskAssignee(7, "One"),)
+    source: Mock = Mock(wraps=gate.OdooTaskSource)
+    monkeypatch.setattr(gate, "OdooTaskSource", source)
+    if selection:
+        assert gate.can_address_assignee(env, project_id=42, task_id=93, recipient_id=7)
+    else:
+        assert gate.list_draft_recipients(env, project_id=42, task_id=93)[1] == (TaskAssignee(7, "One"),)
+    assert [call.args[0].uid for call in source.call_args_list] == [5, 7]
+    assert all(call.kwargs["project_id"] == 42 and call.kwargs["task_id"] == 93 for call in source.call_args_list)
 
 
 def test_recipient_list_filters_each_assignee(
@@ -124,6 +173,18 @@ def test_selection_rechecks_assignment_and_access(
     assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
     results[7] = ReadStatus.AVAILABLE
     card.assignees = ()
+    assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
+
+
+@pytest.mark.parametrize("user_id", [5, 7])
+def test_selection_reports_unexpected_read_failure(
+    recipient_setup: tuple[SimpleNamespace, SimpleNamespace, dict[int, object]], user_id: int,
+) -> None:
+    """Fail closed when either actor's task read raises unexpectedly."""
+    env, card, results = recipient_setup
+    card.assignees = (TaskAssignee(7, None),)
+    results[user_id] = RuntimeError("sensitive")
+    assert gate.check_draft_recipient(env, project_id=4, task_id=9, recipient_id=7) is ReadStatus.FAILED
     assert not gate.can_address_assignee(env, project_id=4, task_id=9, recipient_id=7)
 
 
