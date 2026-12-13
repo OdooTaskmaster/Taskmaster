@@ -5,7 +5,7 @@
         <t t-set="head">
             <meta name="viewport" content="width=device-width, initial-scale=1"/>
             <link rel="stylesheet" t-att-href="stylesheet"/>
-            <script defer="defer" src="/taskmaster/static/src/js/risk_detail.js?v=3"></script>
+            <script defer="defer" src="/taskmaster/static/src/js/risk_detail.js?v=4"></script>
         </t>
         <t t-call="web.layout">
             <main class="risk-workspace">
@@ -113,7 +113,26 @@
                                     <t t-elif="recipient_error and recipients is not None">Получатель недоступен или его доступ изменился. Выберите исполнителя снова.</t>
                                     <t t-elif="selected_recipient">Получатель выбран для этой карточки в текущем сеансе.</t>
                                 </p>
-                                <p>Создание и отправка сообщения пока недоступны. Выбор не переносится между сеансами.</p>
+                                <p>Выбор не переносится между сеансами.</p>
+                                <form t-if="analysis_enabled and recipients" id="risk-draft" method="post"
+                                      t-att-action="note_url" t-att-hidden="not selected_recipient or None">
+                                    <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                                    <input type="hidden" name="result_id" t-att-value="analysis_result_id"/>
+                                    <input type="hidden" name="expanded" t-att-value="analysis_expanded"/>
+                                    <input type="hidden" name="recipient_id" t-att-value="selected_recipient or ''"/>
+                                    <input t-if="dialogue_id" type="hidden" name="dialogue_id" t-att-value="dialogue_id"/>
+                                    <button class="risk-button" type="submit">Подготовить черновик заметки</button>
+                                </form>
+                                <p t-if="note_failed" role="status">Не удалось подготовить заметку на основе доступных сведений.</p>
+                                <div t-if="note" id="risk-draft-result">
+                                    <h3>Черновик внутренней заметки</h3>
+                                    <p t-out="note.text"/>
+                                    <ul t-if="note.links" aria-label="Источники черновика">
+                                        <li t-foreach="note.links" t-as="note_link">
+                                            <a t-att-href="note_link">Открыть источник</a>
+                                        </li>
+                                    </ul>
+                                </div>
                             </div>
                         </section>
                         <section t-if="analysis_enabled" class="risk-list-header risk-analysis">

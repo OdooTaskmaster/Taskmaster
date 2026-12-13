@@ -44,6 +44,9 @@ test("unrelated page needs no form", () => {
 test("choosing a recipient saves in place and reports only confirmed success", async () => {
     const button = { hidden: false };
     const status = { textContent: "" };
+    const draftRecipient = { value: "" };
+    const draft = { hidden: true, elements: { namedItem: () => draftRecipient } };
+    const draftResult = { hidden: false };
     let submit;
     const form = {
         action: "/recipient",
@@ -58,7 +61,10 @@ test("choosing a recipient saves in place and reports only confirmed success", a
     let reply, reject;
     let requests = 0;
     runInNewContext(script, {
-        document: { getElementById: (id) => ({ "risk-recipient": recipient, "risk-recipient-status": status })[id] },
+        document: { getElementById: (id) => ({
+            "risk-recipient": recipient, "risk-recipient-status": status,
+            "risk-draft": draft, "risk-draft-result": draftResult,
+        })[id] },
         FormData: class extends Map {
             constructor(receivedForm) {
                 assert.equal(receivedForm, form);
@@ -88,6 +94,8 @@ test("choosing a recipient saves in place and reports only confirmed success", a
     recipient.value = "11";
     const pending = change();
     assert.equal(recipient.disabled, true);
+    assert.equal(draft.hidden, true);
+    assert.equal(draftResult.hidden, true);
     assert.match(status.textContent, /Сохраняем/);
     await change();
     assert.equal(requests, 1);
@@ -95,11 +103,14 @@ test("choosing a recipient saves in place and reports only confirmed success", a
     await pending;
     assert.match(status.textContent, /Получатель выбран/);
     assert.equal(recipient.value, "11");
+    assert.equal(draft.hidden, false);
+    assert.equal(draftRecipient.value, "11");
     assert.equal(recipient.disabled, false);
     const denied = change();
     reply({ status: 409 });
     await denied;
     assert.match(status.textContent, /Получатель недоступен/);
+    assert.equal(draft.hidden, true);
     assert.equal(recipient.value, "");
     assert.equal(recipient.disabled, false);
     recipient.value = "11";
@@ -127,7 +138,7 @@ test("recipient choice warns about incomplete visibility without implying public
     assert.match(detail, /t-if="recipients is None"/);
     assert.match(detail, /t-elif="not recipients"/);
     assert.match(detail, /t-foreach="recipients"/);
-    assert.match(detail, /Создание и отправка сообщения пока недоступны/);
+    assert.match(detail, /Подготовить черновик заметки/);
     assert.doesNotMatch(detail, /Проверить получателя/);
 });
 

@@ -29,6 +29,7 @@ class ModelRequest:
     response_format: Mapping[str, Any] | None = None
     max_tokens: int | None = None
     temperature: float | None = None
+    reasoning_effort: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

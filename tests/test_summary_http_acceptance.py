@@ -231,6 +231,38 @@ def test_recipient_choice_is_scoped_and_revalidated(
     check.assert_not_called()
 
 
+def test_draft_uses_only_the_verified_choice_on_the_same_card(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Call the graph only for the exact selection; display its released text and links."""
+    monkeypatch.setenv("TASKMASTER_ENABLE_RISK_ANALYSIS", "1")
+    candidates = (controller.TaskAssignee(11, "Исполнитель"),)
+    check: Mock = Mock(return_value=controller.ReadStatus.AVAILABLE)
+    monkeypatch.setattr(controller, "list_draft_recipients", Mock(
+        return_value=(controller.ReadStatus.AVAILABLE, candidates, False),
+    ))
+    monkeypatch.setattr(controller, "check_draft_recipient", check)
+    monkeypatch.setattr(controller, "_try_sync_slot", Mock(return_value=True))
+    monkeypatch.setattr(controller, "load_settings", Mock())
+    monkeypatch.setattr(controller, "OpenAICompatibleModelAdapter", Mock())
+    released = SimpleNamespace(text="Черновик", links=("/odoo/project.task/9",))
+    draft: Mock = Mock(return_value=controller.InternalNote(controller.NoteStatus.READY, released))
+    monkeypatch.setattr(controller, "draft_internal_note", draft)
+    result_id: str = risk_case.saved.result_id
+    assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")[1]["status"] == 409
+    risk_case.routes.select_recipient(4, 9, result_id=result_id, recipient_id="11")
+    assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="12")[1]["status"] == 409
+    assert risk_case.routes.generate_note(4, 10, result_id=result_id, recipient_id="11")[1]["status"] == 409
+    draft.assert_not_called()
+    _, detail, _ = risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")
+    assert detail["note"] is released and not detail["note_failed"]
+    assert draft.call_args.kwargs["recipient_id"] == 11
+    assert draft.call_args.kwargs["snapshot"] == risk_case.saved
+    check.return_value = controller.ReadStatus.UNAVAILABLE
+    assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")[1]["status"] == 409
+    assert draft.call_count == 1
+
+
 @pytest.mark.parametrize(
     ("list_status", "check_fails", "post_status"),
     [("FAILED", False, 503), ("UNAVAILABLE", False, 409), ("AVAILABLE", True, 503)],

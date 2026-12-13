@@ -18,6 +18,7 @@ from odoo.tools import config
 
 from ..adapters.odoo_background import queue_name
 from ..adapters.odoo_draft_recipient import check_draft_recipient, list_draft_recipients
+from ..adapters.odoo_internal_note import draft_internal_note
 from ..adapters.odoo_risk_analysis import PrepareStatus, PreparedRiskAnalysis, prepare_risk_analysis
 from ..adapters.openai_compatible import OpenAICompatibleModelAdapter
 from ..adapters.settings import load_settings
@@ -32,6 +33,7 @@ from ..application.operation_store import Operation, OperationState, StateConfli
 from ..application.project_time import DEFAULT_PROJECT_TIMEZONE, project_zone
 from ..application.model_port import ModelFailure
 from ..application.dialogue_provenance import Evidence, MAX_EVIDENCE, collect_evidence, decode_evidence, encode_evidence
+from ..application.internal_note_graph import InternalNote, NoteStatus
 from ..application.risk_analysis_graph import AnalysisStatus, RiskAnalysis, analyze_risk
 from ..application.risk_analysis_model import RiskAnalysisModel
 from ..application.risk_analysis_signal import RiskSignal
@@ -299,9 +301,19 @@ class SummaryController(Controller):
                                       dialogue_id=dialogue_id, recipient_choice=recipient_id,
                                       recipient_autosave=autosave == "1")
 
+    @route(_DETAIL + "/draft", type="http", auth="user", methods=["POST"], csrf=True)
+    def generate_note(self, project_id: int, task_id: int, result_id: str = "", expanded: str = "",
+                      recipient_id: str = "", dialogue_id: str = "", **_form: str) -> Response:
+        """Generate a read-only note for the verified recipient shown on this risk card."""
+        if environ.get("TASKMASTER_ENABLE_RISK_ANALYSIS") != "1":
+            return request.make_response("Черновик недоступен.", status=404, headers=_HEADERS)
+        return self._show_risk_detail(project_id, task_id, result_id, expanded,
+                                      dialogue_id=dialogue_id, generate_for=recipient_id)
+
     def _show_risk_detail(self, project_id: int, task_id: int, result_id: str, expanded: str,
                           *, question: str | None = None, dialogue_id: str = "", recover_dialogue: bool = False,
-                          recipient_choice: str | None = None, recipient_autosave: bool = False) -> Response:
+                          recipient_choice: str | None = None, recipient_autosave: bool = False,
+                          generate_for: str | None = None) -> Response:
         """Render an authorized saved risk, optionally with analysis or a dialogue.
 
         An explicit recipient choice updates the session only after verification.
@@ -397,6 +409,10 @@ class SummaryController(Controller):
             current_deadline = current_deadline.astimezone(UTC)
         analysis: RiskAnalysis | None = None
         analysis_enabled: bool = environ.get("TASKMASTER_ENABLE_RISK_ANALYSIS") == "1"
+        if generate_for is not None:
+            if not analysis_enabled or store is None or selected_recipient is None or generate_for != str(selected_recipient):
+                return request.make_response("Проверьте выбранного получателя и повторите запрос.", status=409,
+                                             headers=_HEADERS)
         if not analysis_enabled and question is None:
             dialogue_id, recover_dialogue = "", False
         dialogue_url: str | None = None
@@ -549,6 +565,18 @@ class SummaryController(Controller):
                     })
             except (ValueError, StateStoreError, StateConflict):
                 recovery_url = None
+        note: InternalNote | None = None
+        if generate_for is not None:
+            try:
+                if not _try_sync_slot(env):
+                    return request.make_response("Помощник занят. Повторите позже.", status=503, headers=_HEADERS)
+                note = draft_internal_note(
+                    env, store, OpenAICompatibleModelAdapter(load_settings()), snapshot=saved,
+                    row=row, recipient_id=selected_recipient, budget=ReadBudget(),
+                )
+            except (ModelFailure, ValueError, StateStoreError, StateConflict, AccessError, MissingError):
+                _LOGGER.warning("Could not prepare an internal note.")
+                note = InternalNote(NoteStatus.FAILED)
         return request.render(f"{_MODULE}.risk_detail", {
             "row": row, "checked_at": saved.checked_at.astimezone(UTC),
             "historical_deadline": historical_deadline,
@@ -570,6 +598,9 @@ class SummaryController(Controller):
             "recipients_complete": recipients_complete, "selected_recipient": selected_recipient,
             "recipient_error": recipient_error, "recipient_check_failed": check_status is ReadStatus.FAILED,
             "recipient_url": f"{_MENU}/{project_id}/tasks/{task_id}/recipient",
+            "note_url": f"{_MENU}/{project_id}/tasks/{task_id}/draft",
+            "note": None if note is None else note.draft,
+            "note_failed": note is not None and note.status is not NoteStatus.READY,
         }, headers=_HEADERS, lazy=False)
 
     @route(_MENU + "/generate", type="http", auth="user", methods=["POST"], csrf=True)
