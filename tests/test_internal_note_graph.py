@@ -52,7 +52,7 @@ PLAN: str = json.dumps({
 @pytest.mark.parametrize(
     "scenario", [
         "complete", "gap", "no_signal", "invalid_plan", "shared", "still_gap",
-        "revoked", "invented_date", "worded_date", "unknown_source",
+        "revoked", "invented_date", "worded_date", "unknown_source", "whitespace", "control_character",
     ],
 )
 def test_internal_note_delivery(scenario: str) -> None:
@@ -86,6 +86,10 @@ def test_internal_note_delivery(scenario: str) -> None:
         replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к следующей пятнице"}),)
     if scenario == "unknown_source":
         replies = (json.dumps({**PROPOSAL, "citations": ["/mail/message/99"]}),)
+    if scenario == "whitespace":
+        replies = (json.dumps({**PROPOSAL, "action": "Сообщите,\nна каком этапе\tсейчас\u00a0сверка"}),)
+    if scenario == "control_character":
+        replies = (json.dumps({**PROPOSAL, "action": "Сообщите\x00 статус"}),)
     remaining = iter(replies)
 
     def complete(_request: object) -> ModelResponse:
@@ -103,7 +107,7 @@ def test_internal_note_delivery(scenario: str) -> None:
         release=TaskResultRelease(lambda: nullcontext(TaskReadTools(fresh))),
     )
 
-    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source"}:
+    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source", "control_character"}:
         assert result == InternalNote(NoteStatus.UNAVAILABLE if scenario == "revoked" else NoteStatus.FAILED)
     else:
         assert result.status is NoteStatus.READY and result.draft is not None
@@ -121,6 +125,7 @@ def test_internal_note_delivery(scenario: str) -> None:
         else:
             assert result.draft.links == (CARD.source,)
             assert "Последующие работы могут начаться позже" in result.draft.text
+            assert "Сообщите, на каком этапе сейчас сверка." in result.draft.text
     if scenario in {"gap", "no_signal", "shared", "still_gap", "revoked"}:
         source.comments.assert_called_once_with(DAY, DAY, 2)
     elif scenario == "invalid_plan":

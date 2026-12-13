@@ -254,13 +254,18 @@ def test_draft_uses_only_the_verified_choice_on_the_same_card(
     assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="12")[1]["status"] == 409
     assert risk_case.routes.generate_note(4, 10, result_id=result_id, recipient_id="11")[1]["status"] == 409
     draft.assert_not_called()
-    _, detail, _ = risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")
+    prepare_analysis: Mock = Mock(side_effect=AssertionError("Draft must not load dialogue history"))
+    monkeypatch.setattr(controller, "prepare_risk_analysis", prepare_analysis)
+    _, detail, _ = risk_case.routes.generate_note(
+        4, 9, result_id=result_id, recipient_id="11", dialogue_id="00000000-0000-0000-0000-000000000000",
+    )
     assert detail["note"] is released and not detail["note_failed"]
     assert draft.call_args.kwargs["recipient_id"] == 11
     assert draft.call_args.kwargs["snapshot"] == risk_case.saved
     check.return_value = controller.ReadStatus.UNAVAILABLE
     assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")[1]["status"] == 409
     assert draft.call_count == 1
+    prepare_analysis.assert_not_called()
 
 
 @pytest.mark.parametrize(

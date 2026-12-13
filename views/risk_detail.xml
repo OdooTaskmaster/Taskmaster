@@ -120,7 +120,6 @@
                                     <input type="hidden" name="result_id" t-att-value="analysis_result_id"/>
                                     <input type="hidden" name="expanded" t-att-value="analysis_expanded"/>
                                     <input type="hidden" name="recipient_id" t-att-value="selected_recipient or ''"/>
-                                    <input t-if="dialogue_id" type="hidden" name="dialogue_id" t-att-value="dialogue_id"/>
                                     <button class="risk-button" type="submit">Подготовить черновик заметки</button>
                                 </form>
                                 <p t-if="note_failed" role="status">Не удалось подготовить заметку на основе доступных сведений.</p>

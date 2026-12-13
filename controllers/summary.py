@@ -303,12 +303,11 @@ class SummaryController(Controller):
 
     @route(_DETAIL + "/draft", type="http", auth="user", methods=["POST"], csrf=True)
     def generate_note(self, project_id: int, task_id: int, result_id: str = "", expanded: str = "",
-                      recipient_id: str = "", dialogue_id: str = "", **_form: str) -> Response:
+                      recipient_id: str = "", **_form: str) -> Response:
         """Generate a read-only note for the verified recipient shown on this risk card."""
         if environ.get("TASKMASTER_ENABLE_RISK_ANALYSIS") != "1":
             return request.make_response("Черновик недоступен.", status=404, headers=_HEADERS)
-        return self._show_risk_detail(project_id, task_id, result_id, expanded,
-                                      dialogue_id=dialogue_id, generate_for=recipient_id)
+        return self._show_risk_detail(project_id, task_id, result_id, expanded, generate_for=recipient_id)
 
     def _show_risk_detail(self, project_id: int, task_id: int, result_id: str, expanded: str,
                           *, question: str | None = None, dialogue_id: str = "", recover_dialogue: bool = False,

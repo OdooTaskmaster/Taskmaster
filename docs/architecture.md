@@ -451,7 +451,7 @@ Unicode. Например, U+200B в непрозрачном payload сохра
 
 ## Порт внешней модели
 
-В [`application/model_port.py`](../application/model_port.py) объявлен `ModelPort` с методом `complete`, а также `ModelMessage`, `ModelRequest`, `ModelResponse` и `ModelFailure`. Запрос содержит только сообщения, необязательный формат ответа, лимит токенов и температуру; провайдерских полей в контракте нет. `ModelFailure` хранит категорию `ErrorCategory` и необязательный HTTP-код, поэтому исходный текст ошибки провайдера не попадает в сообщение исключения.
+В [`application/model_port.py`](../application/model_port.py) объявлен `ModelPort` с методом `complete`, а также `ModelMessage`, `ModelRequest`, `ModelResponse` и `ModelFailure`. Запрос содержит сообщения и необязательные параметры генерации: формат ответа, лимит токенов, температуру и `reasoning_effort`. Адаптер передаёт `reasoning_effort` только для `z-ai/glm-5.3-flash`. `ModelFailure` хранит категорию `ErrorCategory` и необязательный HTTP-код, поэтому исходный текст ошибки провайдера не попадает в сообщение исключения.
 
 Порт реализует `OpenAICompatibleModelAdapter` из [`adapters/openai_compatible.py`](../adapters/openai_compatible.py): он собирает payload Chat Completions, преобразует ответ в `ModelResponse` и переводит тайм-аут, транспортный сбой, ошибку провайдера и неверный формат в различимые категории. Клиент не сохраняет текст ошибки провайдера; успешный HTTP-ответ с невалидным JSON или не-объектом классифицируется как `invalid_response`. Повторов и резервной модели нет. Из Odoo адаптер вызывается для разбора риска и подготовки черновика при включённом `TASKMASTER_ENABLE_RISK_ANALYSIS`.
 

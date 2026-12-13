@@ -141,6 +141,8 @@ class _AudienceSource:
             ])
             common.intersection_update(visible.ids)
         shared: tuple[Comment, ...] = tuple(item for uid, item in fragments.items() if uid in common)
+        # The manager's truncation flag could reveal that hidden comments exist.
+        # The shared window always remains incomplete.
         return ReadStatus.AVAILABLE, Comments(shared[:limit], truncated=len(shared) > limit)
 
     def worklog(self, start: date, end: date) -> tuple[ReadStatus, Worklog | None]:

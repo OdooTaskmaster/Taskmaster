@@ -32,10 +32,10 @@ _SCHEDULE_WORDS: re.Pattern[str] = re.compile(
 
 def _phrase(value: object, *, ending: str = ".", capitalize: bool = True) -> str:
     """Validate one model phrase without its final separator; e.g. _phrase('Уточните статус.')."""
-    if type(value) is not str or len(value) > 360 or not value.isprintable():
+    if type(value) is not str or len(value) > 360:
         raise ValueError(_INVALID_RESPONSE)
-    text: str = value.strip().removesuffix(ending).rstrip()
-    if (not text or any(char.isnumeric() or char in ".!?…。！？<>/" for char in text)
+    text: str = re.sub(r"[ \t\r\n\u00a0\u202f]+", " ", value).strip(" ").removesuffix(ending).rstrip(" ")
+    if (not text or not text.isprintable() or any(char.isnumeric() or char in ".!?…。！？<>/" for char in text)
             or _SCHEDULE_WORDS.search(text)):
         raise ValueError(_INVALID_RESPONSE)
     return text[0].upper() + text[1:] if capitalize else text

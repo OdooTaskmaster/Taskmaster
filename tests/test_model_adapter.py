@@ -185,7 +185,7 @@ def test_payload_uses_the_configured_model_and_no_secret() -> None:
     assert SECRET_VALUE not in json.dumps(payload)
 
 
-def test_request_has_no_secret_or_provider_fields() -> None:
+def test_request_has_only_messages_and_generation_options() -> None:
     assert set(ModelRequest.__dataclass_fields__) == {
         "messages",
         "response_format",
