@@ -112,19 +112,21 @@ def _run(model: InternalNoteModel, reading: TaskReadRun, release: TaskResultRele
                 return stop(NoteStatus.FAILED)
             if result.context is not None:
                 context = result.context
-        if context == initial:
-            gap: ModelDraft = ModelDraft(
-                f"{_heading(context)} Причину сигнала пока не удалось уточнить. "
-                "Без уточнения может быть трудно оценить риск для выполнения задачи. "
-                "Пожалуйста, сообщите актуальный статус до конца рабочего дня. "
-                "Есть ли препятствие для следующего шага?",
-                (),
-            )
-            return {"branch": "verify", "draft": gap}
-        if release.check(ModelDraft("Проверка оснований", ()), context)[0] is not ReleaseStatus.RELEASED:
-            return stop(NoteStatus.UNAVAILABLE)
-        draft: ModelDraft | None = model.propose(context, _heading(context), final=True)
-        return stop(NoteStatus.FAILED) if draft is None else {"branch": "verify", "draft": draft}
+        heading: str = _heading(context)
+        if context != initial:
+            if release.check(ModelDraft("Проверка оснований", ()), context)[0] is not ReleaseStatus.RELEASED:
+                return stop(NoteStatus.UNAVAILABLE)
+            draft: ModelDraft | None = model.propose(context, heading, final=True)
+            if draft is not None:
+                return {"branch": "verify", "draft": draft}
+        gap: ModelDraft = ModelDraft(
+            f"{heading} Причину сигнала пока не удалось уточнить. "
+            "Без уточнения может быть трудно оценить риск для выполнения задачи. "
+            "Пожалуйста, сообщите актуальный статус до конца рабочего дня. "
+            "Есть ли препятствие для следующего шага?",
+            (),
+        )
+        return {"branch": "verify", "draft": gap}
 
     def verify(state: _State) -> _State:
         """Release the note only while every model input still passes the fresh check."""

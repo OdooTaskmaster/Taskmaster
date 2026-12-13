@@ -29,21 +29,35 @@ pytest.importorskip("langgraph.graph")
 
 DAY: date = date(2026, 12, 10)
 CARD: TaskCard = TaskCard("Подготовить сверку", "in_progress", DAY, True, None, "/odoo/project.task/9")
-PROPOSAL: str = json.dumps({
-    "approach": "status",
+PROPOSAL: dict[str, object] = {
+    "consequence": "Последующие работы могут начаться позже",
+    "action": "Сообщите, на каком этапе сейчас сверка",
+    "question": "Что осталось сделать перед завершением сверки?",
+    "unknown": "что помешало завершить сверку",
     "citations": [CARD.source],
-}, ensure_ascii=False)
+}
+COMMENT: Comment = Comment(DAY, "Участник ждёт выгрузку", "/mail/message/17")
+COMMENT_PROPOSAL: dict[str, object] = {
+    "consequence": "без выгрузки проверка остатков может задержаться",
+    "action": "Уточните, доступна ли выгрузка для сверки",
+    "question": "Получили ли вы выгрузку для проверки?",
+    "unknown": "нужно уточнить: доступна ли выгрузка",
+    "citations": [COMMENT.source],
+}
 PLAN: str = json.dumps({
     "steps": [{"tool": ReadTool.COMMENTS, "start": DAY.isoformat(), "end": DAY.isoformat(), "limit": 2}],
 })
 
 
 @pytest.mark.parametrize(
-    "scenario", ["complete", "gap", "no_signal", "invalid_plan", "shared", "revoked", "invented_date", "worded_date"],
+    "scenario", [
+        "complete", "gap", "no_signal", "invalid_plan", "shared", "still_gap",
+        "revoked", "invented_date", "worded_date", "unknown_source",
+    ],
 )
 def test_internal_note_delivery(scenario: str) -> None:
     """Exercise each source path; only shared evidence may reach the model or the card."""
-    comments: Comments = Comments((Comment(DAY, "Участник ждёт выгрузку", "/mail/message/17"),))
+    comments: Comments = Comments((COMMENT,))
     source: Mock = Mock()
     source.card.return_value = (ReadStatus.AVAILABLE, CARD)
     source.read_types.return_value = (ReadStatus.AVAILABLE, (ReadTool.CARD, ReadTool.COMMENTS))
@@ -58,19 +72,20 @@ def test_internal_note_delivery(scenario: str) -> None:
         initial=((ReadStep(ReadTool.CARD), CARD),), clock=clock,
     )
     port: Mock = Mock()
-    replies: tuple[str, ...] = (PROPOSAL,)
-    if scenario in {"gap", "shared", "revoked"}:
-        replies = ('{"need_data":true}', PLAN, PROPOSAL)
-    if scenario == "shared":
-        replies = (*replies[:-1], PROPOSAL.replace('"status"', '"verification"'))
+    replies: tuple[str, ...] = (json.dumps(PROPOSAL),)
+    if scenario in {"gap", "shared", "revoked", "still_gap"}:
+        final: dict[str, object] = {"need_data": True} if scenario == "still_gap" else COMMENT_PROPOSAL
+        replies = ('{"need_data":true}', PLAN, json.dumps(final))
     if scenario == "no_signal":
         replies = (PLAN,)
     if scenario == "invalid_plan":
         replies = ('{"need_data":true}', PLAN.replace(ReadTool.COMMENTS, "write_task"))
     if scenario == "invented_date":
-        replies = (PROPOSAL.replace('"status"', '"Дедлайн изменён на 31 декабря"'),)
+        replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к 31 декабря"}),)
     if scenario == "worded_date":
-        replies = (PROPOSAL.replace('"status"', '"Срок задачи перенесён на следующую пятницу"'),)
+        replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к следующей пятнице"}),)
+    if scenario == "unknown_source":
+        replies = (json.dumps({**PROPOSAL, "citations": ["/mail/message/99"]}),)
     remaining = iter(replies)
 
     def complete(_request: object) -> ModelResponse:
@@ -88,20 +103,25 @@ def test_internal_note_delivery(scenario: str) -> None:
         release=TaskResultRelease(lambda: nullcontext(TaskReadTools(fresh))),
     )
 
-    if scenario in {"revoked", "invented_date", "worded_date"}:
+    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source"}:
         assert result == InternalNote(NoteStatus.UNAVAILABLE if scenario == "revoked" else NoteStatus.FAILED)
     else:
         assert result.status is NoteStatus.READY and result.draft is not None
         assert result.draft.text.startswith("По задаче «Подготовить сверку» текущий дедлайн — 2026-12-10.")
         assert result.draft.text.count(".") == 4 and result.draft.text.endswith("?")
-        if scenario in {"gap", "no_signal", "invalid_plan"}:
+        if scenario in {"gap", "no_signal", "invalid_plan", "still_gap"}:
             assert "Причину сигнала пока не удалось уточнить" in result.draft.text
             assert result.draft.links == ()
+        elif scenario == "shared":
+            assert result.draft.links == (COMMENT.source,)
+            assert "нужно уточнить: доступна ли выгрузка" in result.draft.text
+            assert "Без выгрузки проверка остатков может задержаться" in result.draft.text
+            assert "Уточните, доступна ли выгрузка для сверки" in result.draft.text
+            assert result.draft.text.endswith("Получили ли вы выгрузку для проверки?")
         else:
             assert result.draft.links == (CARD.source,)
-            assert ("Проверка результата может начаться позже" if scenario == "shared"
-                    else "Последующие работы могут начаться позже") in result.draft.text
-    if scenario in {"gap", "no_signal", "shared", "revoked"}:
+            assert "Последующие работы могут начаться позже" in result.draft.text
+    if scenario in {"gap", "no_signal", "shared", "still_gap", "revoked"}:
         source.comments.assert_called_once_with(DAY, DAY, 2)
     elif scenario == "invalid_plan":
         source.comments.assert_not_called()
@@ -109,9 +129,14 @@ def test_internal_note_delivery(scenario: str) -> None:
         source.read_types.assert_not_called()
     requests: list[str] = [item.args[0].messages[1].content for item in port.complete.call_args_list]
     assert all("Участник ждёт выгрузку" not in request for request in requests[:-1])
-    if scenario == "shared":
+    if scenario in {"shared", "still_gap"}:
         assert len(requests) == 3 and "Участник ждёт выгрузку" in requests[-1]
     elif scenario in {"gap", "revoked"}:
         assert len(requests) == 2 and "Участник ждёт выгрузку" not in requests[-1]
     elif scenario == "no_signal":
         assert len(requests) == 1 and "reading_map" in requests[0]
+    for request in requests:
+        payload: dict[str, object] = json.loads(request)
+        if "allowed_citations" in payload:
+            card: dict[str, object] = payload["evidence"][0]["data"]
+            assert {"assignees", "assignees_complete", "deadline", "deadline_known"}.isdisjoint(card)
