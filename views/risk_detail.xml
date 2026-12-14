@@ -122,7 +122,8 @@
                                     <input type="hidden" name="recipient_id" t-att-value="selected_recipient or ''"/>
                                     <button class="risk-button" type="submit">Подготовить черновик заметки</button>
                                 </form>
-                                <p t-if="note_failed" role="status">Не удалось подготовить заметку на основе доступных сведений.</p>
+                                <p t-if="note_unavailable" role="status">Черновик недоступен для этой карточки.</p>
+                                <p t-if="note_failed" role="status">Не удалось подготовить заметку. Попробуйте ещё раз.</p>
                                 <div t-if="note" id="risk-draft-result">
                                     <h3>Черновик внутренней заметки</h3>
                                     <p t-out="note.text"/>

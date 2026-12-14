@@ -259,13 +259,97 @@ def test_draft_uses_only_the_verified_choice_on_the_same_card(
     _, detail, _ = risk_case.routes.generate_note(
         4, 9, result_id=result_id, recipient_id="11", dialogue_id="00000000-0000-0000-0000-000000000000",
     )
-    assert detail["note"] is released and not detail["note_failed"]
+    assert detail["note"] is released and not detail["note_failed"] and not detail["note_unavailable"]
     assert draft.call_args.kwargs["recipient_id"] == 11
     assert draft.call_args.kwargs["snapshot"] == risk_case.saved
     check.return_value = controller.ReadStatus.UNAVAILABLE
     assert risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")[1]["status"] == 409
     assert draft.call_count == 1
     prepare_analysis.assert_not_called()
+    check.return_value = controller.ReadStatus.AVAILABLE
+    risk_case.routes.select_recipient(4, 9, result_id=result_id, recipient_id="11")
+    for status in (controller.NoteStatus.UNAVAILABLE, controller.NoteStatus.FAILED):
+        draft.return_value = controller.InternalNote(status)
+        _, detail, _ = risk_case.routes.generate_note(4, 9, result_id=result_id, recipient_id="11")
+        assert detail["note"] is None
+        assert detail["note_unavailable"] is (status is controller.NoteStatus.UNAVAILABLE)
+        assert detail["note_failed"] is (status is controller.NoteStatus.FAILED)
+
+
+@pytest.mark.parametrize(
+    ("reader_denied", "expected_status"),
+    [(False, "available"), (True, "unavailable")],
+)
+def test_internal_note_map_requires_each_readers_scope(
+    controller: ModuleType, monkeypatch: pytest.MonkeyPatch, reader_denied: bool, expected_status: str,
+) -> None:
+    """Keep the shared map empty when a reader's task scope cannot be verified."""
+    adapter: ModuleType = sys.modules[controller.draft_internal_note.__module__]
+    branches = (adapter.ReadTool.DESCRIPTION, adapter.ReadTool.COMMENTS)
+    manager: Mock = Mock()
+    manager.read_types.return_value = adapter.ReadStatus.AVAILABLE, branches
+    reader_source: Mock = Mock()
+    reader_source.read_types.return_value = (
+        (adapter.ReadStatus.UNAVAILABLE, None) if reader_denied else (adapter.ReadStatus.AVAILABLE, branches)
+    )
+    monkeypatch.setattr(adapter, "OdooTaskSource", Mock(return_value=reader_source))
+    reader: MagicMock = MagicMock()
+    reader.__getitem__.return_value.has_access.return_value = True
+    reader.__getitem__.return_value.fields_get.side_effect = lambda *, allfields, attributes: dict.fromkeys(allfields)
+    audience = adapter._AudienceSource(manager, (reader,), project_id=4, task_id=9, timezone=UTC)
+    assert audience.read_types() == (expected_status, None if reader_denied else branches)
+    if reader_denied:
+        reader.__getitem__.assert_not_called()
+
+
+@pytest.mark.parametrize("shares_recipient_partner", [False, True])
+def test_internal_note_rejects_task_invisible_login_of_recipient_partner(
+    controller: ModuleType, shares_recipient_partner: bool,
+) -> None:
+    """Include ordinary task readers and deny a partner-linked reader without task access."""
+    adapter: ModuleType = sys.modules[controller.draft_internal_note.__module__]
+    env: MagicMock = MagicMock(uid=7)
+    users: MagicMock = env.__getitem__.return_value.sudo.return_value.search.return_value
+    users.__len__.return_value = 3
+    users.ids = [7, 11, 12]
+    users.filtered_domain.return_value.partner_id.ids = [70, 110]
+    readers: dict[int, MagicMock] = {
+        uid: MagicMock(user=SimpleNamespace(partner_id=SimpleNamespace(id=partner_id)))
+        for uid, partner_id in ((7, 70), (11, 110), (12, 110 if shares_recipient_partner else 120))
+    }
+    for uid, reader in readers.items():
+        reader.__getitem__.return_value.browse.return_value.has_access.return_value = uid != 12
+    env.side_effect = lambda *, user, context, su: readers[user]
+    if shares_recipient_partner:
+        with pytest.raises(adapter.ExecutionDenied):
+            adapter._internal_readers(env, 9, 11)
+    else:
+        assert adapter._internal_readers(env, 9, 11) == (readers[7], readers[11])
+    assert [call.kwargs for call in env.call_args_list] == [
+        {"user": uid, "context": {}, "su": False} for uid in users.ids
+    ]
+
+
+def test_internal_note_comment_limit_applies_after_audience_filter(
+    controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the shared comment and omit the private one and the manager's truncation flag."""
+    adapter: ModuleType = sys.modules[controller.draft_internal_note.__module__]
+    day: date = date(2026, 12, 10)
+    private = adapter.Comment(day, "Закрытый комментарий", "/mail/message/18")
+    shared = adapter.Comment(day, "Общий комментарий", "/mail/message/17")
+    manager: Mock = Mock()
+    manager.comments.return_value = adapter.ReadStatus.AVAILABLE, adapter.Comments((private, shared), truncated=True)
+    reader: MagicMock = MagicMock()
+    messages = reader.__getitem__.return_value
+    messages.has_access.return_value = True
+    messages.fields_get.return_value = dict.fromkeys(("body", "date"))
+    messages.search.return_value = SimpleNamespace(ids=[17])
+    monkeypatch.setattr(adapter, "OdooTaskSource", Mock())
+    audience = adapter._AudienceSource(manager, (reader,), project_id=4, task_id=9, timezone=UTC)
+    assert audience.comments(day, day, 1) == (adapter.ReadStatus.AVAILABLE, adapter.Comments((shared,)))
+    manager.comments.assert_called_once_with(day, day, adapter.COMMENTS_LIMIT)
+    assert ("id", "in", [17, 18]) in messages.search.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -435,8 +519,8 @@ def test_only_known_demo_answer_is_translated(controller: ModuleType) -> None:
 
 def test_display_date_keeps_date_only_and_formats_utc(controller: ModuleType) -> None:
     """Keep a date distinct from an instant and avoid ISO text in the UI."""
-    assert controller._display_date(date(2026, 11, 28)) == "28.11.2026"
-    assert controller._display_date(datetime(2026, 11, 28, 14, 30, tzinfo=UTC)) == "28.11.2026 14:30 UTC"
+    assert controller.display_date(date(2026, 11, 28)) == "28.11.2026"
+    assert controller.display_date(datetime(2026, 11, 28, 14, 30, tzinfo=UTC)) == "28.11.2026 14:30 UTC"
 
 
 def test_detail_does_not_substitute_current_deadline_for_missing_history(risk_case: SimpleNamespace) -> None:

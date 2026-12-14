@@ -3,12 +3,14 @@
 import json
 import logging
 from dataclasses import dataclass
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Literal, TypedDict
 
 from .audit import LOGGER_NAME
 from .internal_note_model import InternalNoteModel
 from .model_port import ModelFailure
+from .project_time import display_date
 from .task_read_map import ReadTool, TaskReadingMap
 from .task_read_plan import (
     PlanResult,
@@ -58,11 +60,19 @@ def _heading(context: ReadingContext) -> str:
     if not isinstance(title, str) or not title.strip():
         message: str = "Task title unavailable"
         raise ValueError(message)
-    deadline: object = card["deadline"]
+    raw_deadline: object = card["deadline"]
+    deadline: str
     if not card["deadline_known"]:
         deadline = "неизвестен"
-    elif deadline is None:
+    elif raw_deadline is None:
         deadline = "не задан"
+    elif isinstance(raw_deadline, str):
+        deadline = display_date(
+            datetime.fromisoformat(raw_deadline) if "T" in raw_deadline else date.fromisoformat(raw_deadline),
+        )
+    else:
+        problem: str = "Invalid task deadline"
+        raise ValueError(problem)
     return f"По задаче «{' '.join(title.split())}» текущий дедлайн — {deadline}."
 
 

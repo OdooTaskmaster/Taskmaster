@@ -30,7 +30,7 @@ from ..adapters.rabbitmq import RabbitQueue
 from ..adapters.sqlite_dialogue_store import DialogueScope, DialogueTurnKind, SQLiteDialogueStore
 from ..adapters.sqlite_state_store import SQLiteStateStore
 from ..application.operation_store import Operation, OperationState, StateConflict, StateStoreError, valid_company_ids
-from ..application.project_time import DEFAULT_PROJECT_TIMEZONE, project_zone
+from ..application.project_time import DEFAULT_PROJECT_TIMEZONE, display_date, project_zone
 from ..application.model_port import ModelFailure
 from ..application.dialogue_provenance import Evidence, MAX_EVIDENCE, collect_evidence, decode_evidence, encode_evidence
 from ..application.internal_note_graph import InternalNote, NoteStatus
@@ -72,13 +72,6 @@ def _answer_text(text: str) -> str:
         "Демонстрационный ответ тестовой модели. Проверьте факты и даты выше; "
         "уточните у исполнителя причину и следующий шаг."
     ) if text.strip() == _DEMO_ANSWER else text
-
-
-def _display_date(value: date | datetime) -> str:
-    """Format a known date for display, converting instants to UTC; e.g. _display_date(date(2026, 11, 28))."""
-    if isinstance(value, datetime):
-        return value.astimezone(UTC).strftime("%d.%m.%Y %H:%M UTC")
-    return value.strftime("%d.%m.%Y")
 
 
 def state_path(database: str) -> Path:
@@ -263,7 +256,7 @@ class SummaryController(Controller):
             "project_timezone": None if result is None else result.project_timezone,
             "risk_labels": _RISK_LABELS,
             "detail_query": detail_query,
-            "stylesheet": f"/{_MODULE}/static/src/css/risk_summary.css?v=2", "display_date": _display_date,
+            "stylesheet": f"/{_MODULE}/static/src/css/risk_summary.css?v=2", "display_date": display_date,
             "waiting_script": f"/{_MODULE}/static/src/js/risk_summary.js?v=1",
         }, headers=_HEADERS, lazy=False)
 
@@ -591,7 +584,7 @@ class SummaryController(Controller):
             "dialogue_turns": visible_turns,
             "history_turns": history_turns, "analysis_text": answer_text,
             "analysis_question": question if question is not None else (visible_turns[-1][0] if visible_turns else ""),
-            "display_date": _display_date,
+            "display_date": display_date,
             "dialogue_recovery_url": recovery_url,
             "recipients": recipients if recipient_status is ReadStatus.AVAILABLE else None,
             "recipients_complete": recipients_complete, "selected_recipient": selected_recipient,
@@ -599,7 +592,8 @@ class SummaryController(Controller):
             "recipient_url": f"{_MENU}/{project_id}/tasks/{task_id}/recipient",
             "note_url": f"{_MENU}/{project_id}/tasks/{task_id}/draft",
             "note": None if note is None else note.draft,
-            "note_failed": note is not None and note.status is not NoteStatus.READY,
+            "note_unavailable": note is not None and note.status is NoteStatus.UNAVAILABLE,
+            "note_failed": note is not None and note.status is NoteStatus.FAILED,
         }, headers=_HEADERS, lazy=False)
 
     @route(_MENU + "/generate", type="http", auth="user", methods=["POST"], csrf=True)

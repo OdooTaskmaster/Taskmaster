@@ -86,9 +86,9 @@ class _AudienceSource:
         common: set[ReadTool] = set(tools)
         for source in self._sources:
             status, permitted = source.read_types()
-            if status is ReadStatus.FAILED:
+            if status is not ReadStatus.AVAILABLE or permitted is None:
                 return status, None
-            common.intersection_update(permitted or ())
+            common.intersection_update(permitted)
         if ReadTool.DESCRIPTION in tools and "description" in self._fields("project.task", ("description",)):
             common.add(ReadTool.DESCRIPTION)
         if ReadTool.COMMENTS in tools and self._fields("mail.message", ("body", "date")) == {"body", "date"}:

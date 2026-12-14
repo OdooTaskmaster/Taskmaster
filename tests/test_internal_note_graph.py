@@ -2,7 +2,8 @@
 
 import json
 from contextlib import nullcontext
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -30,7 +31,7 @@ pytest.importorskip("langgraph.graph")
 DAY: date = date(2026, 12, 10)
 CARD: TaskCard = TaskCard("Подготовить сверку", "in_progress", DAY, True, None, "/odoo/project.task/9")
 PROPOSAL: dict[str, object] = {
-    "consequence": "Последующие работы могут начаться позже",
+    "consequence": "Последующие работы могут начаться позже, если не выяснить суть препятствия",
     "action": "Сообщите, на каком этапе сейчас сверка",
     "question": "Что осталось сделать перед завершением сверки?",
     "unknown": "что помешало завершить сверку",
@@ -53,13 +54,21 @@ PLAN: str = json.dumps({
     "scenario", [
         "complete", "gap", "no_signal", "invalid_plan", "shared", "still_gap",
         "revoked", "invented_date", "worded_date", "unknown_source", "whitespace", "control_character",
+        "datetime_deadline",
     ],
 )
 def test_internal_note_delivery(scenario: str) -> None:
     """Exercise each source path; only shared evidence may reach the model or the card."""
     comments: Comments = Comments((COMMENT,))
+    card: TaskCard = CARD
+    heading: str = "По задаче «Подготовить сверку» текущий дедлайн — 10.12.2026."
+    if scenario == "datetime_deadline":
+        card = replace(CARD, name="Сверка v2.0", deadline=datetime(
+            2026, 12, 11, 1, tzinfo=timezone(timedelta(hours=3)),
+        ))
+        heading = "По задаче «Сверка v2.0» текущий дедлайн — 10.12.2026 22:00 UTC."
     source: Mock = Mock()
-    source.card.return_value = (ReadStatus.AVAILABLE, CARD)
+    source.card.return_value = (ReadStatus.AVAILABLE, card)
     source.read_types.return_value = (ReadStatus.AVAILABLE, (ReadTool.CARD, ReadTool.COMMENTS))
     source.comments.return_value = (ReadStatus.AVAILABLE, Comments(()) if scenario in {"gap", "no_signal"} else comments)
     fresh: Mock = Mock(wraps=source)
@@ -69,7 +78,7 @@ def test_internal_note_delivery(scenario: str) -> None:
     clock: Mock = Mock(return_value=0.0)
     run: TaskReadRun = TaskReadRun(
         TaskReadMap(source, scenario=ReadScenario.DRAFT), TaskReadTools(source),
-        initial=((ReadStep(ReadTool.CARD), CARD),), clock=clock,
+        initial=((ReadStep(ReadTool.CARD), card),), clock=clock,
     )
     port: Mock = Mock()
     replies: tuple[str, ...] = (json.dumps(PROPOSAL),)
@@ -111,8 +120,8 @@ def test_internal_note_delivery(scenario: str) -> None:
         assert result == InternalNote(NoteStatus.UNAVAILABLE if scenario == "revoked" else NoteStatus.FAILED)
     else:
         assert result.status is NoteStatus.READY and result.draft is not None
-        assert result.draft.text.startswith("По задаче «Подготовить сверку» текущий дедлайн — 2026-12-10.")
-        assert result.draft.text.count(".") == 4 and result.draft.text.endswith("?")
+        assert result.draft.text.startswith(heading)
+        assert result.draft.text.removeprefix(heading).count(".") == 3 and result.draft.text.endswith("?")
         if scenario in {"gap", "no_signal", "invalid_plan", "still_gap"}:
             assert "Причину сигнала пока не удалось уточнить" in result.draft.text
             assert result.draft.links == ()
