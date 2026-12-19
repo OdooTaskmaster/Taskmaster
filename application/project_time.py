@@ -6,6 +6,13 @@ from zoneinfo import ZoneInfo
 DEFAULT_PROJECT_TIMEZONE: str = "Europe/Moscow"
 
 
+def display_date(value: date | datetime) -> str:
+    """Format a date or an instant in UTC; e.g. display_date(date(2026, 11, 28)) returns '28.11.2026'."""
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).strftime("%d.%m.%Y %H:%M UTC")
+    return value.strftime("%d.%m.%Y")
+
+
 def project_zone(name: str) -> ZoneInfo:
     """Load an explicit IANA zone; project_zone('Asia/Tokyo') uses that calendar.
 

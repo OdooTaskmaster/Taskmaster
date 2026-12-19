@@ -185,13 +185,25 @@ def test_payload_uses_the_configured_model_and_no_secret() -> None:
     assert SECRET_VALUE not in json.dumps(payload)
 
 
-def test_request_has_no_secret_or_provider_fields() -> None:
+def test_request_has_only_messages_and_generation_options() -> None:
     assert set(ModelRequest.__dataclass_fields__) == {
         "messages",
         "response_format",
         "max_tokens",
         "temperature",
+        "reasoning_effort",
     }
+
+
+@pytest.mark.parametrize("model,expected", [("z-ai/glm-5.3-flash", "low"), (MODEL, None)])
+def test_reasoning_effort_is_sent_for_the_selected_model(model: str, expected: str | None) -> None:
+    """Pass the optional effort to GLM without changing another model's request."""
+    transport: FakeTransport = FakeTransport(body={"choices": [{"message": {"content": "ok"}}]})
+    adapter: OpenAICompatibleModelAdapter = OpenAICompatibleModelAdapter(
+        ModelSettings(Secret(SECRET_VALUE), BASE_URL, model), transport=transport,
+    )
+    adapter.complete(ModelRequest((ModelMessage("user", "ping"),), reasoning_effort="low"))
+    assert transport.sent is not None and transport.sent.get("reasoning_effort") == expected
 
 
 def test_timeout_maps_to_timeout_without_the_raw_message() -> None:

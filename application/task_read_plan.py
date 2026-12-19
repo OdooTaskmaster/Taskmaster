@@ -3,7 +3,8 @@
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -263,6 +264,15 @@ class TaskReadRun:
     def _expired(self) -> bool:
         """Check the shared monotonic deadline before and after external work."""
         return self._clock() >= self._deadline
+
+    @contextmanager
+    def outside_read_budget(self) -> Iterator[None]:
+        """Exclude one model wait, e.g. with run.outside_read_budget(): port.complete(request)."""
+        started: float = self._clock()
+        try:
+            yield
+        finally:
+            self._deadline += self._clock() - started
 
     def prepare(self, *, refresh: bool = False) -> tuple[ReadRunStatus, TaskReadingMap | None]:
         """Cache planning metadata or refresh current rights; e.g. run.prepare(refresh=True)."""

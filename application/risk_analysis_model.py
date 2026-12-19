@@ -99,26 +99,31 @@ class RiskAnalysisModel:
             'Use only parameters listed in each branch. No project, task, actor or company arguments. '
             'Return an empty steps array if no provided reader can help.', question, context, reading_map,
         )
-        steps: object = response.get("steps")
-        if set(response) != {"steps"} or type(steps) is not list or len(steps) > 16:
-            raise ValueError("Invalid risk analysis plan")
-        allowed = {branch.tool: branch for branch in reading_map.branches}
-        plan: list[ReadStep] = []
-        for step in steps:
-            if type(step) is not dict or type(step.get("tool")) is not str:
-                raise ValueError("Invalid risk analysis step")
-            tool: ReadTool = ReadTool(step["tool"])
-            if tool not in allowed or set(step) - {"tool", *allowed[tool].parameters}:
-                raise ValueError("Invalid risk analysis step")
-            dates: list[date | None] = []
-            for field in ("start", "end"):
-                raw: object = step.get(field)
-                parsed: date | None = date.fromisoformat(raw) if type(raw) is str else None
-                if field in step and (parsed is None or parsed.isoformat() != raw):
-                    raise ValueError("Invalid risk analysis date")
-                dates.append(parsed)
-            limit: object = step.get("limit")
-            if "limit" in step and type(limit) is not int:
-                raise ValueError("Invalid risk analysis limit")
-            plan.append(ReadStep(tool, dates[0], dates[1], limit).checked(allowed[tool]))
-        return tuple(plan)
+        return parse_read_plan(response, reading_map)
+
+
+def parse_read_plan(response: dict[str, object], reading_map: TaskReadingMap) -> tuple[ReadStep, ...]:
+    """Validate the common plan schema; e.g. parse_read_plan({'steps': []}, reading_map)."""
+    steps: object = response.get("steps")
+    if set(response) != {"steps"} or type(steps) is not list or len(steps) > 16:
+        raise ValueError("Invalid task read plan")
+    allowed = {branch.tool: branch for branch in reading_map.branches}
+    plan: list[ReadStep] = []
+    for step in steps:
+        if type(step) is not dict or type(step.get("tool")) is not str:
+            raise ValueError("Invalid task read step")
+        tool: ReadTool = ReadTool(step["tool"])
+        if tool not in allowed or set(step) - {"tool", *allowed[tool].parameters}:
+            raise ValueError("Invalid task read step")
+        dates: list[date | None] = []
+        for field in ("start", "end"):
+            raw: object = step.get(field)
+            parsed: date | None = date.fromisoformat(raw) if type(raw) is str else None
+            if field in step and (parsed is None or parsed.isoformat() != raw):
+                raise ValueError("Invalid task read date")
+            dates.append(parsed)
+        limit: object = step.get("limit")
+        if "limit" in step and type(limit) is not int:
+            raise ValueError("Invalid task read limit")
+        plan.append(ReadStep(tool, dates[0], dates[1], limit).checked(allowed[tool]))
+    return tuple(plan)
