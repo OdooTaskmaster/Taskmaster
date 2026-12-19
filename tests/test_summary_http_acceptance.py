@@ -330,6 +330,30 @@ def test_internal_note_rejects_task_invisible_login_of_recipient_partner(
     ]
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_internal_note_history_keeps_only_shared_projection(
+    controller: ModuleType, monkeypatch: pytest.MonkeyPatch, shared: bool,
+) -> None:
+    """Return common transitions or an incomplete empty history when projections differ."""
+    adapter: ModuleType = sys.modules[controller.draft_internal_note.__module__]
+    tools: ModuleType = sys.modules[adapter.History.__module__]
+    start: date = date(2026, 12, 9)
+    end: date = date(2026, 12, 10)
+    history = adapter.History((tools.Transition(end, "stage", 1, 2, "/mail/message/17"),), complete=True)
+    empty = adapter.History((), complete=False)
+    available = adapter.ReadStatus.AVAILABLE
+    manager: Mock = Mock()
+    manager.history.return_value = available, history
+    reader_source: Mock = Mock()
+    reader_source.history.return_value = available, history if shared else empty
+    monkeypatch.setattr(adapter, "OdooTaskSource", Mock(return_value=reader_source))
+    audience = adapter._AudienceSource(manager, (MagicMock(),), project_id=4, task_id=9, timezone=UTC)
+
+    assert audience.history(start, end) == (available, history if shared else empty)
+    manager.history.assert_called_once_with(start, end)
+    reader_source.history.assert_called_once_with(start, end)
+
+
 def test_internal_note_comment_limit_applies_after_audience_filter(
     controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

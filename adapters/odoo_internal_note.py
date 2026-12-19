@@ -120,7 +120,7 @@ class _AudienceSource:
 
     def history(self, start: date, end: date) -> tuple[ReadStatus, History | None]:
         """Return shared stage history or no evidence for the supplied dates."""
-        return self._shared(lambda source: source.history(start, end), History(()))
+        return self._shared(lambda source: source.history(start, end), History((), complete=False))
 
     def comments(self, start: date, end: date, limit: int) -> tuple[ReadStatus, Comments | None]:
         """Intersect comment fragments without reporting how many were omitted."""
