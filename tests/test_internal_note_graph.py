@@ -40,9 +40,9 @@ PROPOSAL: dict[str, object] = {
 COMMENT: Comment = Comment(DAY, "Участник ждёт выгрузку", "/mail/message/17")
 COMMENT_PROPOSAL: dict[str, object] = {
     "consequence": "без выгрузки проверка остатков может задержаться",
-    "action": "Уточните, доступна ли выгрузка для сверки",
+    "action": "Сообщите текущий статус сверки",
     "question": "Получили ли вы выгрузку для проверки?",
-    "unknown": "нужно уточнить: доступна ли выгрузка",
+    "unknown": None,
     "citations": [COMMENT.source],
 }
 PLAN: str = json.dumps({
@@ -127,12 +127,13 @@ def test_internal_note_delivery(scenario: str) -> None:
             assert result.draft.links == ()
         elif scenario == "shared":
             assert result.draft.links == (COMMENT.source,)
-            assert "нужно уточнить: доступна ли выгрузка" in result.draft.text
+            assert "нужно уточнить" not in result.draft.text
             assert "Без выгрузки проверка остатков может задержаться" in result.draft.text
-            assert "Уточните, доступна ли выгрузка для сверки" in result.draft.text
+            assert "Сообщите текущий статус сверки" in result.draft.text
             assert result.draft.text.endswith("Получили ли вы выгрузку для проверки?")
         else:
             assert result.draft.links == (CARD.source,)
+            assert "нужно уточнить: что помешало завершить сверку" in result.draft.text
             assert "Последующие работы могут начаться позже" in result.draft.text
             assert "Сообщите, на каком этапе сейчас сверка." in result.draft.text
     if scenario in {"gap", "no_signal", "shared", "still_gap", "revoked"}:
