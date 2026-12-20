@@ -8,6 +8,8 @@ import requests
 from ._core import ErrorCategory, ModelFailure, ModelRequest, ModelResponse
 from .settings import DEFAULT_TIMEOUT_SECONDS, ModelSettings, Secret
 
+MODELS_WITH_REASONING_EFFORT: tuple[str, ...] = ("z-ai/glm-5.3-flash",)
+
 
 class OpenAICompatibleError(Exception):
     """Report a provider or transport failure without raw details.
@@ -151,7 +153,7 @@ class OpenAICompatibleModelAdapter:
             payload["max_tokens"] = request.max_tokens
         if request.temperature is not None:
             payload["temperature"] = request.temperature
-        if request.reasoning_effort is not None and self._settings.model == "z-ai/glm-5.3-flash":
+        if request.reasoning_effort is not None and self._settings.model in MODELS_WITH_REASONING_EFFORT:
             payload["reasoning_effort"] = request.reasoning_effort
         return payload
 

@@ -13,7 +13,7 @@ from application.internal_note_graph import (
     generate_internal_note,
 )
 from application.internal_note_model import InternalNoteModel
-from application.model_port import ModelResponse
+from application.model_port import ModelRequest, ModelResponse
 from application.risk_analysis_signal import RiskSignal
 from application.task_read_map import ReadScenario, ReadTool, TaskReadMap
 from application.task_read_plan import ReadStep, TaskReadRun
@@ -48,13 +48,14 @@ COMMENT_PROPOSAL: dict[str, object] = {
 PLAN: str = json.dumps({
     "steps": [{"tool": ReadTool.COMMENTS, "start": DAY.isoformat(), "end": DAY.isoformat(), "limit": 2}],
 })
+GAP: dict[str, object] = {"consequence": None, "action": None, "question": None, "unknown": None, "citations": []}
 
 
 @pytest.mark.parametrize(
     "scenario", [
         "complete", "gap", "no_signal", "invalid_plan", "shared", "still_gap",
         "revoked", "invented_date", "worded_date", "unknown_source", "whitespace", "control_character",
-        "datetime_deadline",
+        "datetime_deadline", "partial_draft",
     ],
 )
 def test_internal_note_delivery(scenario: str) -> None:
@@ -83,12 +84,12 @@ def test_internal_note_delivery(scenario: str) -> None:
     port: Mock = Mock()
     replies: tuple[str, ...] = (json.dumps(PROPOSAL),)
     if scenario in {"gap", "shared", "revoked", "still_gap"}:
-        final: dict[str, object] = {"need_data": True} if scenario == "still_gap" else COMMENT_PROPOSAL
-        replies = ('{"need_data":true}', PLAN, json.dumps(final))
+        final: dict[str, object] = GAP if scenario == "still_gap" else COMMENT_PROPOSAL
+        replies = (json.dumps(GAP), PLAN, json.dumps(final))
     if scenario == "no_signal":
         replies = (PLAN,)
     if scenario == "invalid_plan":
-        replies = ('{"need_data":true}', PLAN.replace(ReadTool.COMMENTS, "write_task"))
+        replies = (json.dumps(GAP), PLAN.replace(ReadTool.COMMENTS, "write_task"))
     if scenario == "invented_date":
         replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к 31 декабря"}),)
     if scenario == "worded_date":
@@ -99,12 +100,23 @@ def test_internal_note_delivery(scenario: str) -> None:
         replies = (json.dumps({**PROPOSAL, "action": "Сообщите,\nна каком этапе\tсейчас\u00a0сверка"}),)
     if scenario == "control_character":
         replies = (json.dumps({**PROPOSAL, "action": "Сообщите\x00 статус"}),)
+    if scenario == "partial_draft":
+        replies = (json.dumps({**PROPOSAL, "question": None}),)
     remaining = iter(replies)
 
-    def complete(_request: object) -> ModelResponse:
+    def complete(request: ModelRequest) -> ModelResponse:
         """Simulate a model call that takes longer than the five-second read budget."""
         clock.return_value += 10.0
-        return ModelResponse(next(remaining), "test-double")
+        reply: dict[str, object] = json.loads(next(remaining))
+        if "steps" in reply:
+            assert request.response_format == {"type": "json_object"}
+            return ModelResponse(json.dumps(reply), "test-double")
+        assert request.response_format is not None and request.response_format["type"] == "json_schema"
+        schema = request.response_format["json_schema"]["schema"]
+        assert not schema["additionalProperties"]
+        assert set(schema["required"]) == {"consequence", "action", "question", "unknown", "citations"}
+        assert schema["properties"]["question"]["type"] == ["string", "null"]
+        return ModelResponse(json.dumps(reply), "test-double")
 
     port.complete.side_effect = complete
 
@@ -116,7 +128,7 @@ def test_internal_note_delivery(scenario: str) -> None:
         release=TaskResultRelease(lambda: nullcontext(TaskReadTools(fresh))),
     )
 
-    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source", "control_character"}:
+    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source", "control_character", "partial_draft"}:
         assert result == InternalNote(NoteStatus.UNAVAILABLE if scenario == "revoked" else NoteStatus.FAILED)
     else:
         assert result.status is NoteStatus.READY and result.draft is not None
