@@ -185,13 +185,48 @@ def test_payload_uses_the_configured_model_and_no_secret() -> None:
     assert SECRET_VALUE not in json.dumps(payload)
 
 
-def test_request_has_no_secret_or_provider_fields() -> None:
+def test_request_has_only_messages_and_generation_options() -> None:
     assert set(ModelRequest.__dataclass_fields__) == {
         "messages",
         "response_format",
         "max_tokens",
         "temperature",
+        "reasoning_effort",
     }
+
+
+@pytest.mark.parametrize(
+    "configured_models,model,effort,expected",
+    [
+        ("first-model, z-ai/glm-5.3-flash, ", "z-ai/glm-5.3-flash", "low", "low"),
+        ("first-model, z-ai/glm-5.3-flash, ", "first-model", "low", "low"),
+        ("z-ai/glm-5.3-flash", MODEL, "low", None),
+        (None, "z-ai/glm-5.3-flash", "low", None),
+        (" , ", "z-ai/glm-5.3-flash", "low", None),
+        ("z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", None, None),
+    ],
+)
+def test_reasoning_effort_uses_configured_models(
+    configured_models: str | None, model: str, effort: str | None, expected: str | None,
+) -> None:
+    """Check that settings and the request both opt in to sending effort."""
+    environ: dict[str, str] = {
+        "TASKMASTER_MODEL_API_KEY": SECRET_VALUE,
+        "TASKMASTER_MODEL_BASE_URL": BASE_URL,
+        "TASKMASTER_MODEL": model,
+    }
+    if configured_models is not None:
+        environ["TASKMASTER_MODELS_WITH_REASONING_EFFORT"] = configured_models
+    transport: FakeTransport = FakeTransport(body={"choices": [{"message": {"content": "ok"}}]})
+    adapter: OpenAICompatibleModelAdapter = OpenAICompatibleModelAdapter(
+        load_settings(environ), transport=transport,
+    )
+    adapter.complete(ModelRequest((ModelMessage("user", "ping"),), reasoning_effort=effort))
+    assert transport.sent is not None
+    if expected is None:
+        assert "reasoning_effort" not in transport.sent
+    else:
+        assert transport.sent["reasoning_effort"] == expected
 
 
 def test_timeout_maps_to_timeout_without_the_raw_message() -> None:

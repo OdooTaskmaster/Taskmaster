@@ -12,6 +12,7 @@ API_KEY_VARIABLE: str = "TASKMASTER_MODEL_API_KEY"
 BASE_URL_VARIABLE: str = "TASKMASTER_MODEL_BASE_URL"
 MODEL_VARIABLE: str = "TASKMASTER_MODEL"
 TIMEOUT_VARIABLE: str = "TASKMASTER_MODEL_TIMEOUT_SECONDS"
+REASONING_EFFORT_MODELS_VARIABLE: str = "TASKMASTER_MODELS_WITH_REASONING_EFFORT"
 
 
 class Secret:
@@ -42,7 +43,7 @@ class Secret:
 
 @dataclass(frozen=True, slots=True)
 class ModelSettings:
-    """Group the resolved endpoint, model and timeout.
+    """Group the resolved endpoint, model, timeout and effort-capable models.
 
     The endpoint and model are mandatory, so the code never picks a provider
     on the caller's behalf. The credential is a Secret, so printing the
@@ -54,6 +55,7 @@ class ModelSettings:
     base_url: str
     model: str
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    models_with_reasoning_effort: tuple[str, ...] = ()
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> ModelSettings:
@@ -77,11 +79,16 @@ def load_settings(environ: Mapping[str, str] | None = None) -> ModelSettings:
     raw_model: str = (source.get(MODEL_VARIABLE) or "").strip()
     if not raw_model:
         raise ModelFailure(ErrorCategory.MISSING_MODEL)
+    raw_effort_models: str = source.get(REASONING_EFFORT_MODELS_VARIABLE, "")
+    effort_models: tuple[str, ...] = tuple(
+        model for entry in raw_effort_models.split(",") if (model := entry.strip())
+    )
     return ModelSettings(
         api_key=Secret(raw_key),
         base_url=raw_base_url,
         model=raw_model,
         timeout_seconds=_positive_int(source.get(TIMEOUT_VARIABLE), DEFAULT_TIMEOUT_SECONDS),
+        models_with_reasoning_effort=effort_models,
     )
 
 

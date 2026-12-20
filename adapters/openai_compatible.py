@@ -151,6 +151,11 @@ class OpenAICompatibleModelAdapter:
             payload["max_tokens"] = request.max_tokens
         if request.temperature is not None:
             payload["temperature"] = request.temperature
+        if (
+            request.reasoning_effort is not None
+            and self._settings.model in self._settings.models_with_reasoning_effort
+        ):
+            payload["reasoning_effort"] = request.reasoning_effort
         return payload
 
     def _read_response(self, data: Mapping[str, Any]) -> ModelResponse:

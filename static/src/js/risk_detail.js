@@ -4,6 +4,8 @@
     if (recipient) {
         const form = recipient.form;
         const status = document.getElementById("risk-recipient-status");
+        const draft = document.getElementById("risk-draft");
+        const draftResult = document.getElementById("risk-draft-result");
         form.addEventListener("submit", (event) => event.preventDefault());
         form.querySelector("button[type=submit]").hidden = true;
         recipient.options[0].disabled = true;
@@ -12,10 +14,16 @@
             const data = new FormData(form);
             data.set("autosave", "1");
             recipient.disabled = true;
+            if (draft) draft.hidden = true;
+            if (draftResult) draftResult.hidden = true;
             status.textContent = "Сохраняем выбор…";
             try {
                 const response = await fetch(form.action, { method: "POST", body: data, redirect: "error" });
                 if (response.status === 204) {
+                    if (draft) {
+                        draft.elements.namedItem("recipient_id").value = recipient.value;
+                        draft.hidden = false;
+                    }
                     status.textContent = "Получатель выбран для этой карточки в текущем сеансе.";
                 } else if (response.status === 409) {
                     recipient.value = "";
