@@ -38,25 +38,14 @@ _NOTE_FORMAT: dict[str, object] = {
         },
     },
 }
-_SCHEDULE_WORDS: re.Pattern[str] = re.compile(
-    r"\b(?:дедлайн\w*|срок\w*|завтра\w*|сегодня\w*|вчера\w*|"
-    r"понедельник\w*|вторник\w*|сред[уые]|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*|"
-    r"январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяе]|июн\w*|июл\w*|август\w*|"
-    r"сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|"
-    r"недел\w*|месяц\w*|сут(?:ки|ок|кам|ками|ках)|час(?:а|ов|ам|ами|ах)?|минут\w*|"
-    r"(?:рабоч\w*|календарн\w*) (?:ден[ьья]\w*|дн\w*)|до конца дня|к концу дня|"
-    r"(?:через|в течение|не позднее) [^.!?]{0,40}(?:день|дня|дней))\b",
-    re.IGNORECASE,
-)
 
 
-def _phrase(value: object, *, ending: str = ".", capitalize: bool = True) -> str:
-    """Validate one model phrase without its final separator; e.g. _phrase('Уточните статус.')."""
+def _phrase(value: object, *, capitalize: bool = True) -> str:
+    """Normalize a bounded text field for assembly; e.g. _phrase('Уточните статус.') drops the final dot."""
     if type(value) is not str or len(value) > 360:
         raise ValueError(_INVALID_RESPONSE)
-    text: str = re.sub(r"[ \t\r\n\u00a0\u202f]+", " ", value).strip(" ").removesuffix(ending).rstrip(" ")
-    if (not text or not text.isprintable() or any(char.isnumeric() or char in ".!?…。！？<>/" for char in text)
-            or _SCHEDULE_WORDS.search(text)):
+    text: str = re.sub(r"[ \t\r\n\u00a0\u202f]+", " ", value).lstrip(" ").rstrip(" .!?…。！？")
+    if not text or not text.isprintable():
         raise ValueError(_INVALID_RESPONSE)
     return text[0].upper() + text[1:] if capitalize else text
 
@@ -120,13 +109,14 @@ class InternalNoteModel:
             "конкретное действие, в question задай один уточняющий вопрос. Свяжи формулировки с наблюдениями, "
             "не выдавай предположения за факты. Адресат уже выбран, сведения о назначениях намеренно не переданы: "
             "не делай выводов о назначениях и не предлагай их менять. "
-            "Для каждого поля используй одну фразу без завершающего знака. "
+            "Для каждого текстового поля используй одну фразу без завершающего знака, "
+            "чтобы итоговая заметка уложилась в пять предложений. "
             "Начинай action с глагола в повелительном наклонении, например «Сообщите», без местоимения «вы». "
             "Если уточняющий question уже однозначно показывает, какого факта не хватает, верни unknown: null. "
             "Заполняй unknown только для важного неизвестного факта, который не отражён в вопросе. "
             "Назови такой факт без вводного «нужно уточнить», например «доступна ли выгрузка». "
             "Если такого факта нет, верни unknown: null. "
-            "Не пиши названия задачи, дат, чисел, дедлайнов или сроков словами или цифрами ни в одном поле: "
+            "Не добавляй название задачи, даты, дедлайны или сроки: "
             "их подставит сервер. Не пересказывай прошлую просрочку и не спрашивай о дедлайне. "
             "Если есть только карточка, предложи сообщить текущий статус, а в вопросе уточни оставшийся шаг. "
             "Если дополнительный источник называет возможное препятствие, свяжи с ним последствие, действие "
@@ -159,7 +149,7 @@ class InternalNoteModel:
             risk += f"; нужно уточнить: {unknown}"
         consequence: str = _phrase(response["consequence"])
         action: str = _phrase(response["action"])
-        question: str = _phrase(response["question"], ending="?")
+        question: str = _phrase(response["question"])
         return ModelDraft(
             f"{heading} {risk}. {consequence}. До конца рабочего дня: {action}. {question}?",
             tuple(dict.fromkeys(citations)),

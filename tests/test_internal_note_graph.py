@@ -54,7 +54,7 @@ GAP: dict[str, object] = {"consequence": None, "action": None, "question": None,
 @pytest.mark.parametrize(
     "scenario", [
         "complete", "gap", "no_signal", "invalid_plan", "shared", "still_gap",
-        "revoked", "invented_date", "worded_date", "unknown_source", "whitespace", "control_character",
+        "revoked", "numeric_date", "worded_date", "free_punctuation", "unknown_source", "whitespace", "control_character",
         "datetime_deadline", "partial_draft",
     ],
 )
@@ -90,10 +90,13 @@ def test_internal_note_delivery(scenario: str) -> None:
         replies = (PLAN,)
     if scenario == "invalid_plan":
         replies = (json.dumps(GAP), PLAN.replace(ReadTool.COMMENTS, "write_task"))
-    if scenario == "invented_date":
-        replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к 31 декабря"}),)
-    if scenario == "worded_date":
-        replies = (json.dumps({**PROPOSAL, "action": "Подготовьте сверку к следующей пятнице"}),)
+    flexible_actions: dict[str, str] = {
+        "numeric_date": "Проверьте выгрузку от 10.12.2026",
+        "worded_date": "Уточните, поступила ли выгрузка в пятницу",
+        "free_punctuation": "Проверьте импорт/экспорт версии 2. Затем уточните значение <порог>!",
+    }
+    if scenario in flexible_actions:
+        replies = (json.dumps({**PROPOSAL, "action": flexible_actions[scenario]}),)
     if scenario == "unknown_source":
         replies = (json.dumps({**PROPOSAL, "citations": ["/mail/message/99"]}),)
     if scenario == "whitespace":
@@ -128,12 +131,14 @@ def test_internal_note_delivery(scenario: str) -> None:
         release=TaskResultRelease(lambda: nullcontext(TaskReadTools(fresh))),
     )
 
-    if scenario in {"revoked", "invented_date", "worded_date", "unknown_source", "control_character", "partial_draft"}:
+    if scenario in {"revoked", "unknown_source", "control_character", "partial_draft"}:
         assert result == InternalNote(NoteStatus.UNAVAILABLE if scenario == "revoked" else NoteStatus.FAILED)
     else:
         assert result.status is NoteStatus.READY and result.draft is not None
         assert result.draft.text.startswith(heading)
-        assert result.draft.text.removeprefix(heading).count(".") == 3 and result.draft.text.endswith("?")
+        assert result.draft.text.endswith("?")
+        if scenario not in flexible_actions:
+            assert result.draft.text.removeprefix(heading).count(".") == 3
         if scenario in {"gap", "no_signal", "invalid_plan", "still_gap"}:
             assert "Причину сигнала пока не удалось уточнить" in result.draft.text
             assert result.draft.links == ()
@@ -147,7 +152,8 @@ def test_internal_note_delivery(scenario: str) -> None:
             assert result.draft.links == (CARD.source,)
             assert "нужно уточнить: что помешало завершить сверку" in result.draft.text
             assert "Последующие работы могут начаться позже" in result.draft.text
-            assert "Сообщите, на каком этапе сейчас сверка." in result.draft.text
+            action: str = flexible_actions.get(scenario, "Сообщите, на каком этапе сейчас сверка").removesuffix("!")
+            assert f"До конца рабочего дня: {action}." in result.draft.text
     if scenario in {"gap", "no_signal", "shared", "still_gap", "revoked"}:
         source.comments.assert_called_once_with(DAY, DAY, 2)
     elif scenario == "invalid_plan":
