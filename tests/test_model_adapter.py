@@ -195,15 +195,38 @@ def test_request_has_only_messages_and_generation_options() -> None:
     }
 
 
-@pytest.mark.parametrize("model,expected", [("z-ai/glm-5.3-flash", "low"), (MODEL, None)])
-def test_reasoning_effort_is_sent_for_the_selected_model(model: str, expected: str | None) -> None:
-    """Pass the optional effort to GLM without changing another model's request."""
+@pytest.mark.parametrize(
+    "configured_models,model,effort,expected",
+    [
+        ("first-model, z-ai/glm-5.3-flash, ", "z-ai/glm-5.3-flash", "low", "low"),
+        ("first-model, z-ai/glm-5.3-flash, ", "first-model", "low", "low"),
+        ("z-ai/glm-5.3-flash", MODEL, "low", None),
+        (None, "z-ai/glm-5.3-flash", "low", None),
+        (" , ", "z-ai/glm-5.3-flash", "low", None),
+        ("z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", None, None),
+    ],
+)
+def test_reasoning_effort_uses_configured_models(
+    configured_models: str | None, model: str, effort: str | None, expected: str | None,
+) -> None:
+    """Check that settings and the request both opt in to sending effort."""
+    environ: dict[str, str] = {
+        "TASKMASTER_MODEL_API_KEY": SECRET_VALUE,
+        "TASKMASTER_MODEL_BASE_URL": BASE_URL,
+        "TASKMASTER_MODEL": model,
+    }
+    if configured_models is not None:
+        environ["TASKMASTER_MODELS_WITH_REASONING_EFFORT"] = configured_models
     transport: FakeTransport = FakeTransport(body={"choices": [{"message": {"content": "ok"}}]})
     adapter: OpenAICompatibleModelAdapter = OpenAICompatibleModelAdapter(
-        ModelSettings(Secret(SECRET_VALUE), BASE_URL, model), transport=transport,
+        load_settings(environ), transport=transport,
     )
-    adapter.complete(ModelRequest((ModelMessage("user", "ping"),), reasoning_effort="low"))
-    assert transport.sent is not None and transport.sent.get("reasoning_effort") == expected
+    adapter.complete(ModelRequest((ModelMessage("user", "ping"),), reasoning_effort=effort))
+    assert transport.sent is not None
+    if expected is None:
+        assert "reasoning_effort" not in transport.sent
+    else:
+        assert transport.sent["reasoning_effort"] == expected
 
 
 def test_timeout_maps_to_timeout_without_the_raw_message() -> None:
