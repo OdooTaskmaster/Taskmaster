@@ -10,8 +10,8 @@ import pytest
 
 from adapters import odoo_summary_delivery as delivery
 from adapters.sqlite_state_store import SQLiteStateStore
-from application.operation_store import Operation, OperationState, StateStoreError
-from application.risk_summary import ProjectRiskSummary, build_project_risk_summary
+from application.operation_store import Operation, OperationState
+from application.risk_summary import ProjectRiskSummary, SummaryRow, SummaryStatus, build_project_risk_summary
 from application.summary_store import SavedSummary
 
 _NOW: datetime = datetime(2026, 12, 22, 9, tzinfo=UTC)
@@ -33,6 +33,8 @@ def scheduled_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Schedul
     )
     recipient: Mock = Mock()
     recipient.user.has_group.return_value = True
+    recipient.__getitem__ = Mock()
+    recipient["project.project"].sudo.return_value.search_count.return_value = 1
     monkeypatch.setattr(delivery, "_recipient_environment", lambda *_: nullcontext(recipient))
     return delivery.OdooSummaryDelivery(store, Mock(), "test"), recipient, operation
 
@@ -57,6 +59,32 @@ def test_do_not_send_manual_or_unauthorized_summary(
     recipient.cr.commit.assert_not_called()
 
 
+@pytest.mark.parametrize(("manager", "approved"), [(False, 1), (True, 0)])
+def test_current_manager_role_and_schedule_approval_are_required(
+    scheduled_result: ScheduledResult, monkeypatch: pytest.MonkeyPatch, manager: bool, approved: int,
+) -> None:
+    """Suppress delivery when the current role or schedule clearance is gone."""
+    deliver, recipient, operation = scheduled_result
+    recipient.user.has_group.return_value = manager
+    check: Mock = recipient["project.project"].sudo.return_value.search_count
+    check.return_value = approved
+    writer: Mock = Mock()
+    monkeypatch.setattr(delivery, "write_with_receipt", writer)
+    monkeypatch.setattr(delivery, "can_read_summary", Mock(return_value=True))
+
+    deliver(operation.operation_id)
+
+    if manager:
+        check.assert_called_once()
+        domain: list[tuple[str, str, object]] = check.call_args.args[0]
+        assert ("taskmaster_morning_enabled", "=", True) in domain
+        assert ("taskmaster_morning_recipient_id", "=", operation.recipient_id) in domain
+    else:
+        check.assert_not_called()
+    writer.assert_not_called()
+    recipient.cr.commit.assert_not_called()
+
+
 def test_post_failure_leaves_calculation_succeeded_and_requests_retry(
     scheduled_result: ScheduledResult, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -66,7 +94,7 @@ def test_post_failure_leaves_calculation_succeeded_and_requests_retry(
     monkeypatch.setattr(delivery, "write_with_receipt", writer)
     monkeypatch.setattr(delivery, "can_read_summary", Mock(return_value=True))
 
-    with pytest.raises(StateStoreError) as failure:
+    with pytest.raises(delivery.InboxDeliveryFailed) as failure:
         deliver(operation.operation_id)
     assert "private" not in str(failure.value)
     recipient.cr.commit.assert_not_called()
@@ -120,3 +148,22 @@ def test_post_is_inbox_only_and_contains_scoped_link() -> None:
         thread._message_create.return_value, [{"id": 8, "uid": 7, "notif": "inbox"}],
     )
     assert [call[0] for call in thread.mock_calls] == ["_message_create", "_notify_thread_by_inbox"]
+
+
+def test_body_links_only_first_seven_risks_without_project_text() -> None:
+    """Render an incomplete result with at most seven links scoped to that version."""
+    snapshot: SavedSummary = _empty_summary()
+    rows: tuple[SummaryRow, ...] = tuple(
+        SummaryRow(task_id, "project text", (), None, True, None, "/unused", ())
+        for task_id in range(10, 18)
+    )
+    saved: SavedSummary = replace(snapshot, summary=replace(snapshot.summary, status=SummaryStatus.PARTIAL, rows=rows))
+
+    body: str = delivery._notification_body(saved)
+
+    assert "Проверка неполная." in body
+    assert body.count("<li>") == 7
+    assert '/3/tasks/10?result_id=a%3C1">Риск 1</a>' in body
+    assert '/3/tasks/16?result_id=a%3C1">Риск 7</a>' in body
+    assert "/tasks/17" not in body
+    assert "project text" not in body

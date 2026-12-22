@@ -104,7 +104,10 @@ def run_tick(
             deliver(operation_id)
 
     background.recover(limit=1)
-    return queue.receive(handle)
+    if deliver is None:
+        return queue.receive(handle)
+    delivery: ModuleType = _load("adapters.odoo_summary_delivery")
+    return queue.receive(handle, retry_once_on=delivery.InboxDeliveryFailed)
 
 
 def _failure_types() -> tuple[type[BaseException], ...]:

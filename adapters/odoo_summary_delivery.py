@@ -28,6 +28,10 @@ class InboxUnavailable(Exception):
     """Signal that no private Inbox entry can be created; e.g. raise InboxUnavailable()."""
 
 
+class InboxDeliveryFailed(StateStoreError):
+    """Report a failed Inbox write eligible for one broker retry."""
+
+
 def _notification_body(saved: summary_store.SavedSummary) -> str:
     """Render an authorized status and links to the saved result and its first risks.
 
@@ -96,7 +100,7 @@ class OdooSummaryDelivery:
         """Deliver one successful scheduled result; return None for an acknowledged outcome.
 
         Denials and Inbox misconfiguration leave no receipt. Unexpected failures
-        raise a safe StateStoreError so the existing consumer retries delivery.
+        raise InboxDeliveryFailed so the consumer can retry a first delivery.
         Example: deliver('run-1') handles both the first delivery and redelivery.
         """
         operation: Operation | None = self._store.get_background_operation(operation_id)
@@ -116,13 +120,31 @@ class OdooSummaryDelivery:
                 )
                 if saved is None or saved.summary.status is risk_summary.SummaryStatus.FAILED:
                     raise ExecutionDenied()
+                # The settings are admin-only. Check only the current approval
+                # after the recipient has passed the normal read checks.
+                approved: int = recipient["project.project"].sudo().search_count([
+                    ("id", "=", operation.project_id),
+                    ("active", "=", True),
+                    ("is_template", "=", False),
+                    ("taskmaster_morning_enabled", "=", True),
+                    ("taskmaster_morning_recipient_id", "=", operation.recipient_id),
+                ])
+                if not approved:
+                    raise ExecutionDenied()
                 key: str = f"summary-inbox:{operation.recipient_id}:{operation.operation_id}"
-                write_with_receipt(recipient, key, lambda: _post_inbox(recipient, saved))
-                recipient.cr.commit()
+                try:
+                    write_with_receipt(recipient, key, lambda: _post_inbox(recipient, saved))
+                    recipient.cr.commit()
+                except InboxUnavailable:
+                    raise
+                except Exception:
+                    # Preserve a mail-path AccessError as a write failure; the
+                    # recipient context otherwise treats it as an ACL denial.
+                    raise InboxDeliveryFailed() from None
         except ExecutionDenied:
-            _LOGGER.warning("Scheduled summary Inbox delivery denied.")
+            _LOGGER.warning("Scheduled summary Inbox delivery denied: operation_id=%s", operation_id)
         except InboxUnavailable:
-            _LOGGER.warning("Scheduled summary Inbox delivery unavailable.")
+            _LOGGER.warning("Scheduled summary Inbox delivery unavailable: operation_id=%s", operation_id)
         except Exception:
-            _LOGGER.warning("Scheduled summary Inbox delivery failed.")
-            raise StateStoreError() from None
+            _LOGGER.warning("Scheduled summary Inbox delivery failed: operation_id=%s", operation_id)
+            raise InboxDeliveryFailed() from None

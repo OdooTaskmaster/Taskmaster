@@ -1,6 +1,6 @@
 ﻿"""Check the Odoo worker runner, trusted scope and launcher loop."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -348,6 +348,28 @@ def test_run_tick_recovers_before_receiving() -> None:
     assert calls == ["recover", "receive"]
     background_operations.recover.assert_called_once_with(limit=1)
     background_operations.execute.assert_called_once_with("op-1", runner)
+
+
+def test_run_tick_calculates_before_delivery_and_propagates_delivery_failure() -> None:
+    """Hand the transport only the Inbox failure type for bounded redelivery."""
+    from adapters.odoo_summary_delivery import InboxDeliveryFailed
+
+    background_operations: Mock = Mock()
+    queue: Mock = Mock()
+    runner: Mock = Mock()
+
+    def deliver(operation_id: str) -> None:
+        background_operations.execute.assert_called_once_with(operation_id, runner)
+        raise InboxDeliveryFailed()
+
+    def receive(handle: Callable[[str], None], *, retry_once_on: type[Exception]) -> bool:
+        assert retry_once_on is InboxDeliveryFailed
+        handle("op-1")
+        return True
+
+    queue.receive.side_effect = receive
+    with pytest.raises(InboxDeliveryFailed):
+        worker.run_tick(background_operations, queue, runner, deliver)
 
 
 def test_serve_waits_bounded_after_idle_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:

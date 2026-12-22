@@ -17,6 +17,7 @@ from uuid import uuid4
 
 if TYPE_CHECKING:
     from odoo.api import Environment
+    from odoo.orm.models import BaseModel
 
 _OPERATION_PREFIX: str = "summary-timing-"
 _ADDON_PACKAGE: str = Path(__file__).resolve().parents[1].name
@@ -95,7 +96,7 @@ def run(
     Require the exact test database, an ordinary recipient, a readable
     synthetic project, an explicit fixture task count and run count. Read the
     fixture once through the worker's own recipient gate, then call the real
-    OdooSummaryRunner for each run with a prebuilt running operation. Start
+    OdooSummaryRunner for each run with a prebuilt scheduled operation. Start
     perf_counter immediately before each runner call, which performs the Odoo
     read, summary build and SQLite save, and stop after the save transaction
     has committed. Queue waiting, operation acceptance and snapshot checks are
@@ -109,7 +110,26 @@ def run(
     storage: ModuleType = _load("adapters.sqlite_state_store")
     operations: ModuleType = _load("application.operation_store")
 
-    with background._recipient_environment(env, expected_db, user_id) as recipient:
+    project: BaseModel = env["project.project"].browse(project_id).exists()
+    if (not project or not project.active or project.is_template
+            or not project.taskmaster_morning_enabled or project.taskmaster_morning_recipient_id.id != user_id):
+        raise AssertionError("Configure the synthetic project's approved morning recipient.")
+    company_ids: tuple[int, ...] | None = project._taskmaster_recipient_scope(user_id)
+    timezone: str = project.taskmaster_morning_timezone
+    if company_ids is None or not timezone:
+        raise AssertionError("The scheduled probe requires an authorized recipient and project time zone.")
+    background.project_zone(timezone)
+    if (len(project.type_ids) != 5 or len(project.allowed_internal_user_ids) != 3
+            or getattr(project, "allow_timesheets", False)):
+        raise AssertionError("The project does not match the PRJ-03 fixture profile.")
+    tasks: BaseModel = env["project.task"].search([("project_id", "=", project.id)])
+    history_count: int = env["mail.message"].search_count([
+        ("model", "=", "project.task"), ("res_id", "in", tasks.ids),
+        "|", ("message_type", "=", "comment"), ("tracking_value_ids", "!=", False),
+    ])
+    if history_count or len(tasks) != expected_task_count:
+        raise AssertionError("The fixture has unexpected task history or task count.")
+    with background._recipient_environment(env, expected_db, user_id, company_ids) as recipient:
         observed_tasks: int = len(background.read_summary_tasks(recipient, project_id))
     if observed_tasks != expected_task_count:
         raise AssertionError("The requested fixture task count does not match the readable project.")
@@ -123,6 +143,7 @@ def run(
             operations.Operation(
                 f"{_OPERATION_PREFIX}{uuid4().hex}", user_id, project_id, user_id,
                 operations.OperationState.RUNNING, now, now,
+                company_ids=company_ids, project_timezone=timezone, scheduled=True,
             )
             for _ in range(run_count)
         )
@@ -155,6 +176,9 @@ def run(
             "user_id": user_id,
             "project_id": project_id,
             "task_count": expected_task_count,
+            "task_history_count": history_count,
+            "project_timezone": timezone,
+            "company_ids": company_ids,
         },
         "run_count": run_count,
         "samples_ms": list(samples),
