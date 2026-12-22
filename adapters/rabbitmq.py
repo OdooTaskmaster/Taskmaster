@@ -5,6 +5,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 import importlib
 import json
+import logging
 import math
 import re
 import threading
@@ -16,6 +17,7 @@ MAX_TIMEOUT_SECONDS: float = 30.0
 MAX_MESSAGE_BYTES: int = 512
 _OPERATION_ID: re.Pattern[str] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _QUEUE_ARGUMENTS_KEY: str = "x-queue-type"
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 class BrokerUnavailable(Exception):
@@ -207,13 +209,16 @@ class RabbitQueue:
             self._reset()
             return False
 
-    def receive(self, handle: Callable[[str], None]) -> bool:
+    def receive(
+        self, handle: Callable[[str], None], *, retry_once_on: type[Exception] | None = None,
+    ) -> bool:
         """Consume at most one message and acknowledge it only after handle returns.
 
         Return False for an empty queue. A malformed message is acknowledged
         and discarded, returning True without calling handle. If handle raises,
         the connection is closed so RabbitMQ requeues the message and the
-        original exception is propagated unchanged. Transport and
+        original exception is propagated unchanged. A redelivered message with
+        a failure matching retry_once_on is rejected without requeue. Transport and
         acknowledgement failures raise BrokerUnavailable. Example:
         queue.receive(process_operation) returns True after one valid message.
         """
@@ -250,9 +255,18 @@ class RabbitQueue:
                     return True
                 try:
                     handle(operation_id)
-                except BaseException:
-                    self._reset()
-                    raise
+                except BaseException as error:
+                    if (retry_once_on is None or not isinstance(error, retry_once_on)
+                            or getattr(method, "redelivered", False) is not True):
+                        self._reset()
+                        raise
+                    try:
+                        channel.basic_nack(delivery_tag, requeue=False)
+                    except Exception:
+                        self._reset()
+                        raise BrokerUnavailable() from None
+                    _LOGGER.error("Broker redelivery failed; rejected without requeue: operation_id=%s", operation_id)
+                    return True
                 try:
                     channel.basic_ack(delivery_tag)
                 except Exception:

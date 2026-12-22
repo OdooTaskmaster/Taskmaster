@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any, Callable
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -147,7 +148,8 @@ class _FakeChannel:
         delivery_tag: int
         body: Any
         delivery_tag, body = self.broker.messages.popleft()
-        return (SimpleNamespace(delivery_tag=delivery_tag, redelivered=False), _Properties(), body)
+        return (SimpleNamespace(delivery_tag=delivery_tag, redelivered=delivery_tag in self.broker.redeliveries),
+                _Properties(), body)
 
     def basic_ack(self, delivery_tag: int = 0, multiple: bool = False) -> None:
         if self.broker.ack_error is not None:
@@ -191,6 +193,7 @@ class _FakeBroker:
         self.ack_error: BaseException | None = None
         self.publish_behavior: str = "ack"
         self.messages: deque[tuple[int, Any]] = deque()
+        self.redeliveries: set[int] = set()
         self.connections: list[_FakeConnection] = []
         self.pika: SimpleNamespace = SimpleNamespace(
             URLParameters=_URLParameters,
@@ -401,6 +404,26 @@ def test_receive_handler_error_requeues_and_propagates(
     assert broker.channel.ack_calls == []
     assert broker.channel.aborted is True
     assert broker.connections[0].aborted is True
+
+
+def test_receive_rejects_repeated_delivery_failure_and_advances(queue: RabbitQueue, broker: _FakeBroker) -> None:
+    """Retry a first failure, reject its failed redelivery, then consume the next operation."""
+    failed_body: bytes = b'{"version":1,"operation_id":"op-1"}'
+    broker.messages.append((1, failed_body))
+    handler: Mock = Mock(side_effect=RuntimeError)
+    with pytest.raises(RuntimeError):
+        queue.receive(handler, retry_once_on=RuntimeError)
+    assert broker.connections[0].aborted
+
+    broker.redeliveries.add(2)
+    broker.messages.extend([(2, failed_body), (3, b'{"version":1,"operation_id":"op-2"}')])
+    assert queue.receive(handler, retry_once_on=RuntimeError)
+    assert broker.channel.nack_calls == [(2, False)]
+    assert not broker.channel.ack_calls
+    handler.side_effect = None
+    assert queue.receive(handler, retry_once_on=RuntimeError)
+    handler.assert_called_with("op-2")
+    assert broker.channel.ack_calls == [3]
 
 
 def test_receive_transport_and_ack_failures_raise_broker_unavailable(

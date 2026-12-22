@@ -88,14 +88,26 @@ def _positive_length(value: int) -> int:
     return value
 
 
-def run_tick(background: "BackgroundOperations", queue: "RabbitQueue", runner: "OdooSummaryRunner") -> bool:
+def run_tick(
+    background: "BackgroundOperations", queue: "RabbitQueue", runner: "OdooSummaryRunner",
+    deliver: Callable[[str], None] | None = None,
+) -> bool:
     """Recover at most one pending dispatch, then receive at most one operation.
 
     Example: run_tick(background, queue, runner) returns True when a message
     was handled and False when the queue was empty.
     """
+    def handle(operation_id: str) -> None:
+        """Finish calculation and delivery before acknowledgement; handle('run-1') returns None."""
+        background.execute(operation_id, runner)
+        if deliver is not None:
+            deliver(operation_id)
+
     background.recover(limit=1)
-    return queue.receive(lambda operation_id: background.execute(operation_id, runner))
+    if deliver is None:
+        return queue.receive(handle)
+    delivery: ModuleType = _load("adapters.odoo_summary_delivery")
+    return queue.receive(handle, retry_once_on=delivery.InboxDeliveryFailed)
 
 
 def _failure_types() -> tuple[type[BaseException], ...]:
@@ -110,6 +122,7 @@ def _failure_types() -> tuple[type[BaseException], ...]:
 
 def serve(
     background: "BackgroundOperations", queue: "RabbitQueue", runner: "OdooSummaryRunner", *,
+    deliver: Callable[[str], None] | None = None,
     max_ticks: int | None = None, idle_seconds: float = DEFAULT_IDLE_SECONDS,
     failure_seconds: float = DEFAULT_FAILURE_SECONDS, sleep: Callable[[float], None] = time.sleep,
 ) -> int:
@@ -131,7 +144,7 @@ def serve(
     while max_ticks is None or ticks < max_ticks:
         wait: float = idle
         try:
-            handled: bool = run_tick(background, queue, runner)
+            handled: bool = run_tick(background, queue, runner, deliver)
         except failures:
             wait = failure_wait
             failure_wait = min(failure_wait * 2.0, MAX_FAILURE_SECONDS)
@@ -180,6 +193,7 @@ def run(
     except ImportError:
         raise RuntimeError("Install the dependencies from requirements-worker.txt.") from None
     adapter: ModuleType = _load("adapters.odoo_background")
+    delivery: ModuleType = _load("adapters.odoo_summary_delivery")
     store_module: ModuleType = _load("adapters.sqlite_state_store")
     rabbitmq: ModuleType = _load("adapters.rabbitmq")
     operations: ModuleType = _load("application.background_operations")
@@ -189,10 +203,11 @@ def run(
     queue = rabbitmq.RabbitQueue(url, adapter.queue_name(expected_db), queue_limit)
     background = operations.BackgroundOperations(store, queue.publish)
     runner = adapter.OdooSummaryRunner(store, env, expected_db, project_timezone=project_timezone)
+    deliver: Callable[[str], None] = delivery.OdooSummaryDelivery(store, env, expected_db)
     _logger.info("Background worker started.")
     try:
         return serve(
-            background, queue, runner, max_ticks=max_ticks,
+            background, queue, runner, deliver=deliver, max_ticks=max_ticks,
             idle_seconds=idle_seconds, failure_seconds=failure_seconds,
         )
     finally:
