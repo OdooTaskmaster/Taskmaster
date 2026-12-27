@@ -117,6 +117,16 @@ class TaskResultRelease:
             local_deadline = min(local_deadline, deadline)
         return bool(inherited) and self._verify(None, inherited, local_deadline) is ReleaseStatus.RELEASED
 
+    def check_scope(self) -> bool:
+        """Check the selected card in a fresh transaction, even for a question without sources."""
+        deadline: float = self._clock() + self._seconds
+        try:
+            with self._fresh_tools() as tools:
+                status, card = tools.read_task_card()
+        except Exception:  # noqa: BLE001
+            return False
+        return status is ReadStatus.AVAILABLE and card is not None and self._clock() < deadline
+
     def _verify(self, context: ReadingContext | None, inherited: tuple[Evidence, ...], deadline: float) -> ReleaseStatus:
         """Replay current and inherited reads in one fresh scope; return RELEASED only if all match."""
         if len(inherited) > MAX_EVIDENCE:

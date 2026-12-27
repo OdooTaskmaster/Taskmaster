@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<odoo noupdate="1">
+    <record id="ir_cron_taskmaster_dialogue_retention" model="ir.cron">
+        <field name="name">Taskmaster: delete expired dialogues</field>
+        <field name="model_id" ref="model_taskmaster_dialogue_retention"/>
+        <field name="state">code</field>
+        <field name="code">model._cron_purge_expired()</field>
+        <field name="user_id" ref="base.user_root"/>
+        <field name="interval_number">1</field>
+        <field name="interval_type">days</field>
+    </record>
+</odoo>

@@ -20,25 +20,28 @@ from ..adapters.odoo_background import queue_name
 from ..adapters.odoo_draft_recipient import check_draft_recipient, list_draft_recipients
 from ..adapters.odoo_risk_analysis import PrepareStatus, PreparedRiskAnalysis, prepare_risk_analysis
 from ..adapters.openai_compatible import OpenAICompatibleModelAdapter
-from ..adapters.settings import load_settings
+from ..adapters.settings import ModelSettings, load_settings
 from ..adapters.odoo_summary_access import can_read_summary
 from ..adapters.odoo_summary_source import read_summary_tasks
 from ..adapters.odoo_task_reader import readable_projects
 from ..adapters.odoo_task_tools import OdooTaskSource
 from ..adapters.rabbitmq import RabbitQueue
-from ..adapters.sqlite_dialogue_store import DialogueScope, DialogueTurnKind, SQLiteDialogueStore
+from ..adapters.sqlite_dialogue_store import (
+    Dialogue, DialogueScope, DialogueTurn, DialogueTurnKind, SQLiteDialogueStore, dialogue_retention,
+)
 from ..adapters.sqlite_state_store import SQLiteStateStore
 from ..application.operation_store import Operation, OperationState, StateConflict, StateStoreError, valid_company_ids
 from ..application.project_time import DEFAULT_PROJECT_TIMEZONE, project_zone
 from ..application.model_port import ModelFailure
-from ..application.dialogue_provenance import Evidence, MAX_EVIDENCE, collect_evidence, decode_evidence, encode_evidence
+from ..application.dialogue_provenance import Evidence, collect_evidence, decode_evidence, encode_evidence
 from ..application.risk_analysis_graph import AnalysisStatus, RiskAnalysis, analyze_risk
-from ..application.risk_analysis_model import RiskAnalysisModel
+from ..application.risk_analysis_model import HistoryTurn, RiskAnalysisModel
 from ..application.risk_analysis_signal import RiskSignal
 from ..application.task_read_plan import ReadBudget
 from ..application.risk_summary import ProjectRiskSummary, SummaryRow, SummaryStatus, build_project_risk_summary
 from ..application.summary_store import SavedSummary
 from ..application.task_read_tools import ReadStatus, TaskAssignee, TaskCard
+from ..application.task_result_release import TaskResultRelease
 
 if TYPE_CHECKING:
     from odoo.api import Environment
@@ -52,6 +55,7 @@ _MAX_ODOO_ID: int = 2**31 - 1
 _PREVIEW_SIZE: int = 7
 _SLOT_NAMESPACE: int = 0x544D5253
 _MAX_SLOTS: int = 32
+_MAX_DIALOGUE_TURNS: int = 10
 _RISK_LABELS: dict[str, str] = {
     "RR-01": "Просроченные задачи",
     "RR-02": "Близкий срок без движения",
@@ -70,6 +74,39 @@ def _answer_text(text: str) -> str:
         "Демонстрационный ответ тестовой модели. Проверьте факты и даты выше; "
         "уточните у исполнителя причину и следующий шаг."
     ) if text.strip() == _DEMO_ANSWER else text
+
+
+def _authorized_history(
+    turns: tuple[DialogueTurn, ...], gate: TaskResultRelease,
+) -> list[HistoryTurn]:
+    """Return authorized question/answer pairs in question order, with replay evidence.
+
+    Example: _authorized_history((question,), gate) returns [HistoryTurn(question.body, None)].
+    A pair with an unverifiable answer is omitted as a unit.
+    """
+    answers: dict[str, DialogueTurn] = {
+        turn.question_turn_id: turn for turn in turns if turn.question_turn_id is not None
+    }
+    checked: dict[tuple[Evidence, ...], bool] = {}
+    history: list[HistoryTurn] = []
+    deadline: float = monotonic() + 2.0
+    for turn in reversed(turns):
+        if turn.kind is not DialogueTurnKind.QUESTION:
+            continue
+        answer: DialogueTurn | None = answers.get(turn.turn_id)
+        if answer is None:
+            history.append(HistoryTurn(turn.body, None))
+            continue
+        try:
+            proof: tuple[Evidence, ...] = decode_evidence(answer.provenance or "")
+        except (ValueError, RecursionError):
+            continue
+        if proof not in checked:
+            checked[proof] = monotonic() < deadline and gate.check_history(proof, deadline=deadline)
+        if checked[proof]:
+            history.append(HistoryTurn(turn.body, answer.body, proof))
+    history.reverse()
+    return history
 
 
 def _display_date(value: date | datetime) -> str:
@@ -416,101 +453,85 @@ class SummaryController(Controller):
                     return not_found()
                 if (prepared.status is PrepareStatus.READY and prepared.run is not None and prepared.gate is not None
                         and prepared.snapshot is not None and prepared.row is not None):
-                    gate = prepared.gate
-                    inherited: tuple[Evidence, ...] = ()
+                    gate: TaskResultRelease = prepared.gate
                     path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
-                    policy: tuple[str | None, str | None] = (
-                        environ.get("TASKMASTER_DIALOGUE_RETENTION_DAYS"), environ.get("TASKMASTER_DIALOGUE_WINDOW"),
-                    )
-                    dialogues: SQLiteDialogueStore | None = None
-                    dialogue_expires_at: datetime | None = None
-                    if policy != (None, None) or dialogue_id or recover_dialogue:
-                        if not all(policy):
-                            return not_found() if dialogue_id or recover_dialogue else request.make_response(
-                                "Разбор риска недоступен.", status=503, headers=_HEADERS,
-                            )
-                        days, window = map(int, policy)
-                        if not (1 <= days <= 365 and 2 <= window <= 12):
-                            raise ValueError("Invalid dialogue policy")
-                        ttl: timedelta = timedelta(days=days)
-                        scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
-                        now: datetime = datetime.now(UTC)
-                        if question is None and not path.is_file():
-                            return not_found()
-                        dialogues = SQLiteDialogueStore(path, read_only=question is None)
-                        if recover_dialogue and not dialogue_id:
-                            latest = dialogues.latest_dialogue(scope, now=now)
-                            if latest is None:
-                                return not_found()
-                            dialogue_id = latest.dialogue_id
-                        if dialogue_id:
-                            dialogue = dialogues.get_dialogue(dialogue_id, scope, now=now) if len(dialogue_id) == 36 else None
-                            if dialogue is None:
-                                return not_found()
-                        else:
-                            dialogue = dialogues.start_dialogue(scope, now=now, ttl=ttl)
-                            dialogue_id = dialogue.dialogue_id
-                        dialogue_expires_at = dialogue.expires_at
-                        dialogue_url = f"{_MENU}/{project_id}/tasks/{task_id}?" + urlencode({
-                            "dialogue_id": dialogue_id, "result_id": result_id, "expanded": expanded,
-                        })
-                        turns = dialogues.recent_turns(dialogue_id, scope, now=now, window=window)
-                        answers = {turn.question_turn_id: turn for turn in turns if turn.kind is DialogueTurnKind.ANSWER}
-                        history_deadline: float = monotonic() + 2.0
-                        for turn in reversed(turns):
-                            if turn.kind is not DialogueTurnKind.QUESTION:
-                                continue
-                            answer = answers.get(turn.turn_id)
-                            if answer is None:
-                                visible_turns.append((turn.body, None))
-                                continue
-                            try:
-                                proof = decode_evidence(answer.provenance)
-                            except (ValueError, RecursionError):
-                                continue
-                            combined: tuple[Evidence, ...] = tuple(dict.fromkeys((*inherited, *proof)))
-                            if (len(combined) <= MAX_EVIDENCE - budget.max_calls - 1
-                                    and monotonic() < history_deadline
-                                    and (combined == inherited or gate.check_history(combined, deadline=history_deadline))):
-                                inherited = combined
-                                visible_turns.append((turn.body, answer.body))
-                        visible_turns.reverse()
+                    window: int = int(environ.get("TASKMASTER_DIALOGUE_WINDOW") or str(_MAX_DIALOGUE_TURNS))
+                    if not 1 <= window <= 12:
+                        raise ValueError("Invalid dialogue policy")
+                    window = min(window, _MAX_DIALOGUE_TURNS)
+                    ttl: timedelta = dialogue_retention()
+                    scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
+                    now: datetime = datetime.now(UTC)
+                    if question is None and not path.is_file():
+                        return not_found()
+                    dialogues: SQLiteDialogueStore = SQLiteDialogueStore(path, read_only=question is None)
+                    dialogue: Dialogue | None
+                    if dialogue_id:
+                        dialogue = dialogues.get_dialogue(dialogue_id, scope, now=now) if len(dialogue_id) == 36 else None
+                    elif recover_dialogue:
+                        dialogue = dialogues.latest_dialogue(scope, now=now)
+                    else:
+                        dialogue = dialogues.start_dialogue(scope, now=now, ttl=ttl)
+                    if dialogue is None:
+                        return not_found()
+                    dialogue_id = dialogue.dialogue_id
+                    dialogue_expires_at: datetime = dialogue.expires_at
+                    dialogue_url = f"{_MENU}/{project_id}/tasks/{task_id}?" + urlencode({
+                        "dialogue_id": dialogue_id, "result_id": result_id, "expanded": expanded,
+                    })
                     if question is not None:
-                        accepted = None if dialogues is None else dialogues.add_question(
+                        if not gate.check_scope():
+                            return not_found()
+                        turns: tuple[DialogueTurn, ...] = dialogues.recent_turns(dialogue_id, scope, now=now, window=None)
+                        accepted: DialogueTurn = dialogues.add_question(
                             dialogue_id, scope, question=question or "Объяснить сигнал", now=datetime.now(UTC), ttl=ttl,
                         )
+                        dialogue_expires_at = accepted.expires_at
+                        model_history: tuple[HistoryTurn, ...] = tuple(_authorized_history(turns, gate)[-window:])
+                        answer_evidence: tuple[Evidence, ...] = ()
                         try:
+                            settings: ModelSettings = load_settings()
                             model: RiskAnalysisModel = RiskAnalysisModel(
-                                OpenAICompatibleModelAdapter(load_settings()),
+                                OpenAICompatibleModelAdapter(settings),
                                 signal=RiskSignal.from_saved(prepared.snapshot, prepared.row),
-                                history=tuple((q, a) for q, a in visible_turns if a is not None),
-                                history_allowed=lambda: dialogue_expires_at is not None
-                                and datetime.now(UTC) < dialogue_expires_at and gate.check_history(inherited),
+                                history=model_history, context_tokens=settings.context_tokens,
+                                inputs_allowed=lambda evidence: datetime.now(UTC) < dialogue_expires_at
+                                and gate.check_scope() and gate.check_history(evidence),
                             )
-                            analysis = analyze_risk(question, model=model, reading=prepared.run,
-                                                    release=gate, inherited=inherited)
+                            analysis = analyze_risk(question, model=model, reading=prepared.run, release=gate)
                             if analysis.status is AnalysisStatus.UNAVAILABLE:
                                 return not_found()
-                            if (dialogues is not None and accepted is not None and analysis.facts is not None
-                                    and analysis.explanation is not None):
-                                dialogues.record_answer(dialogue_id, accepted.turn_id, scope,
+                            if analysis.explanation is not None:
+                                if analysis.facts is None:
+                                    raise ValueError("Missing evidence for dialogue answer")
+                                answer_evidence = collect_evidence(analysis.facts, analysis.inherited)
+                                recorded: DialogueTurn = dialogues.record_answer(dialogue_id, accepted.turn_id, scope,
                                     answer=analysis.explanation.text,
-                                    provenance=encode_evidence(collect_evidence(analysis.facts, inherited)),
+                                    provenance=encode_evidence(answer_evidence),
                                     now=datetime.now(UTC), ttl=ttl)
+                                dialogue_expires_at = recorded.expires_at
                         except (ModelFailure, ValueError, StateStoreError, StateConflict):
                             analysis = None
                         analysis_failed = analysis is None or analysis.explanation is None
-                        if analysis_failed:
-                            visible_turns.clear()
-                            if accepted is not None:
-                                visible_turns.append((question, None))
-                    if dialogue_expires_at is not None and datetime.now(UTC) >= dialogue_expires_at:
+                    now = datetime.now(UTC)
+                    turns = dialogues.recent_turns(dialogue_id, scope, now=now, window=None)
+                    if question is not None and not analysis_failed:
+                        turns = tuple(turn for turn in turns
+                                      if accepted.turn_id not in (turn.turn_id, turn.question_turn_id))
+                    visible_turns = [(turn.question, turn.answer) for turn in _authorized_history(turns, gate)]
+                    if not gate.check_scope():
+                        return not_found()
+                    if question is not None and not analysis_failed and not gate.check_history(answer_evidence):
+                        analysis = None
+                        analysis_failed = True
+                    if datetime.now(UTC) >= dialogue_expires_at:
                         return not_found() if question is not None else self._show_risk_detail(
                             project_id, task_id, result_id, expanded,
                         )
                 else:
                     analysis_failed = True
             except (ValueError, StateStoreError, StateConflict):
+                analysis = None
                 analysis_failed = True
                 visible_turns.clear()
             if analysis_failed and dialogue_url is None:
@@ -532,10 +553,7 @@ class SummaryController(Controller):
         history_turns = [(q, "" if a and a.strip() == _DEMO_ANSWER else a) for q, a in history_turns]
         recovery_url: str | None = None
         dialogue_path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
-        if (analysis_enabled and dialogue_url is None and dialogue_path.is_file()
-                and all(environ.get(key) for key in (
-                    "TASKMASTER_DIALOGUE_RETENTION_DAYS", "TASKMASTER_DIALOGUE_WINDOW",
-                ))):
+        if analysis_enabled and dialogue_url is None and dialogue_path.is_file():
             try:
                 recovery_scope: DialogueScope = DialogueScope(
                     env.uid, project_id, task_id, result_id, tuple(env.companies.ids),

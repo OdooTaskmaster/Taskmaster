@@ -3,6 +3,7 @@
 from collections.abc import Iterator, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from importlib import import_module
+import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -306,18 +307,38 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
     assert options["status"] == 404
     graph.assert_not_called()
     monkeypatch.setenv("TASKMASTER_ENABLE_RISK_ANALYSIS", "1")
+    risk_case.env.companies.ids = [3, 1]
     monkeypatch.setattr(controller, "_try_sync_slot", lambda _env: True)
+    gate: Mock = Mock()
     monkeypatch.setattr(controller, "prepare_risk_analysis", lambda *_a, **_kw: controller.PreparedRiskAnalysis(
-        controller.PrepareStatus.READY, Mock(), Mock(), risk_case.saved, risk_case.saved.summary.rows[0],
+        controller.PrepareStatus.READY, Mock(), gate, risk_case.saved, risk_case.saved.summary.rows[0],
     ))
     monkeypatch.setattr(controller, "load_settings", Mock())
     monkeypatch.setattr(controller, "OpenAICompatibleModelAdapter", Mock())
     explanation: SimpleNamespace = SimpleNamespace(text="Подтверждённый срок прошёл.", links=())
-    graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.ANSWERED, explanation=explanation)
+    provenance = import_module(f"{controller.__package__.rsplit('.', 1)[0]}.application.dialogue_provenance")
+    context = SimpleNamespace(observations=(SimpleNamespace(step=provenance.ReadStep(provenance.ReadTool.CARD),
+                                                           encoded=b"{}"),))
+    graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.ANSWERED, context, explanation)
     _, detail, _ = risk_case.routes.risk_analysis(**args)
     assert detail["analysis"] is explanation
     assert detail["analysis_text"] == explanation.text
     assert graph.call_args.args == (args["question"],)
+    original_write = controller.SQLiteDialogueStore.record_answer
+
+    def persist_then_revoke(store: object, *args: object, **kwargs: object) -> object:
+        """Revoke the source after the verified answer has been committed."""
+        turn = original_write(store, *args, **kwargs)
+        gate.check_history.return_value = False
+        return turn
+
+    with monkeypatch.context() as revoked:
+        revoked.setattr(controller.SQLiteDialogueStore, "record_answer", persist_then_revoke)
+        _, withheld, _ = risk_case.routes.risk_analysis(**args)
+        assert withheld["analysis_text"] is None and withheld["analysis_failed"]
+    gate.check_history.return_value = True
+    _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=args["result_id"], dialogue_id=withheld["dialogue_id"])
+    assert reopened["analysis_text"] == explanation.text
     graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.UNAVAILABLE)
     _, options = risk_case.routes.risk_analysis(**args)
     assert options["status"] == 404
@@ -380,14 +401,79 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
     gate.check_history.return_value = True
     model_type: Mock = Mock()
     monkeypatch.setattr(controller, "RiskAnalysisModel", model_type)
+    _, other, _ = risk_case.routes.risk_analysis(4, 9, result_id=key, question="Другой диалог")
+    assert other["dialogue_id"] != dialogue_id
+    assert model_type.call_args.kwargs["history"] == ()
     risk_case.routes.risk_analysis(4, 9, result_id=key, dialogue_id=dialogue_id, question="What changed?")
-    assert model_type.call_args.kwargs["history"] == (("Why?", "Previously visible evidence"),)
-    assert graph.call_args.kwargs["inherited"]
+    prior, = model_type.call_args.kwargs["history"]
+    assert (prior.question, prior.answer) == ("Why?", "Previously visible evidence")
+    assert prior.evidence
     gate.check_history.return_value = False
     gate.check_history.reset_mock()
     _, revoked, _ = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue_id)
     assert revoked["dialogue_turns"] == [("What changed?", None)]
     gate.check_history.assert_called_once()
+    risk_case.routes.risk_analysis(4, 9, result_id=key, dialogue_id=dialogue_id, question="Continue?")
+    prior, = model_type.call_args.kwargs["history"]
+    assert (prior.question, prior.answer) == ("What changed?", None)
+
+
+def test_model_receives_latest_ten_turns_but_card_keeps_full_history(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use one real route and model request builder with synthetic storage and transport."""
+    monkeypatch.setenv("TASKMASTER_ENABLE_RISK_ANALYSIS", "1")
+    monkeypatch.delenv("TASKMASTER_DIALOGUE_WINDOW", raising=False)
+    monkeypatch.delenv("TASKMASTER_DIALOGUE_RETENTION_DAYS", raising=False)
+    monkeypatch.setattr(controller, "_try_sync_slot", lambda _env: True)
+    monkeypatch.setattr(controller, "load_settings", Mock(return_value=SimpleNamespace(context_tokens=None)))
+    gate: Mock = Mock()
+    monkeypatch.setattr(controller, "prepare_risk_analysis", Mock(return_value=controller.PreparedRiskAnalysis(
+        controller.PrepareStatus.READY, Mock(), gate, risk_case.saved, risk_case.saved.summary.rows[0],
+    )))
+    risk_case.env.companies.ids = [3, 1]
+    key: str = risk_case.saved.result_id
+    scope = controller.DialogueScope(7, 4, 9, key, (3, 1))
+    store = controller.SQLiteDialogueStore(controller.state_path("qa").with_suffix(".dialogue.sqlite3"))
+    now: datetime = datetime.now(UTC)
+    ttl: timedelta = timedelta(days=30)
+    dialogue = store.start_dialogue(scope, now=now, ttl=ttl)
+    other = store.start_dialogue(scope, now=now, ttl=ttl)
+    store.add_question(other.dialogue_id, scope, question="Другой диалог", now=now, ttl=ttl)
+    for index in range(12):
+        store.add_question(dialogue.dialogue_id, scope, question=f"Вопрос {index}", now=now, ttl=ttl)
+    transport: Mock = Mock()
+    transport.complete.return_value = SimpleNamespace(content='{"need_data":true}')
+    monkeypatch.setattr(controller, "OpenAICompatibleModelAdapter", Mock(return_value=transport))
+
+    def interrupt(question: str, *, model: controller.RiskAnalysisModel, **_ports: object) -> controller.RiskAnalysis:
+        """Check committed acceptance before simulating a model interruption."""
+        current = store.recent_turns(dialogue.dialogue_id, scope, now=datetime.now(UTC), window=1)
+        assert [turn.body for turn in current] == [question]
+        proof = import_module(f"{controller.__package__.rsplit('.', 1)[0]}.application.dialogue_provenance")
+        model.assess(question, SimpleNamespace(
+            observations=(SimpleNamespace(step=proof.ReadStep(proof.ReadTool.CARD), encoded=b"{}"),),
+            model_json="[]",
+        ))
+        return controller.RiskAnalysis(controller.AnalysisStatus.FAILED)
+
+    monkeypatch.setattr(controller, "analyze_risk", interrupt)
+    risk_case.routes.risk_analysis(4, 9, result_id=key, dialogue_id=dialogue.dialogue_id, question="Продолжение")
+    payload = json.loads(transport.complete.call_args.args[0].messages[1].content)
+    assert payload["dialogue"] == [[f"Вопрос {index}", None] for index in range(2, 12)]
+    _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue.dialogue_id)
+    assert reopened["history_turns"] == [(f"Вопрос {index}", None) for index in range(12)] + [("Продолжение", None)]
+
+    gate.check_scope.return_value = False
+    _, denied = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue.dialogue_id)
+    assert denied["status"] == 404
+    gate.check_scope.side_effect = [True, False, False]
+    monkeypatch.setattr(controller, "analyze_risk", Mock(side_effect=interrupt))
+    _, denied = risk_case.routes.risk_analysis(
+        4, 9, result_id=key, dialogue_id=dialogue.dialogue_id, question="Права изменились",
+    )
+    assert denied["status"] == 404
+    transport.complete.assert_called_once()
 
 
 def test_only_known_demo_answer_is_translated(controller: ModuleType) -> None:

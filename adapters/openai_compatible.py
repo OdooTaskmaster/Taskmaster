@@ -28,6 +28,10 @@ class OpenAICompatibleInvalidResponse(OpenAICompatibleError):
     """Report a successful HTTP response with an invalid body."""
 
 
+class OpenAICompatibleContextLength(OpenAICompatibleError):
+    """Report a provider's structured context-length rejection."""
+
+
 class OpenAICompatibleTimeout(OpenAICompatibleError):
     """Report a request that exceeded the configured timeout."""
 
@@ -87,6 +91,14 @@ class OpenAICompatibleClient:
             raise OpenAICompatibleError(0) from None
 
         if not response.ok:
+            if response.status_code == 400:
+                try:
+                    body: object = response.json()
+                except ValueError:
+                    body = None
+                details: object = body.get("error") if isinstance(body, Mapping) else None
+                if isinstance(details, Mapping) and details.get("code") == "context_length_exceeded":
+                    raise OpenAICompatibleContextLength(response.status_code)
             raise OpenAICompatibleError(response.status_code)
 
         try:
@@ -179,6 +191,8 @@ class OpenAICompatibleModelAdapter:
 
     @staticmethod
     def _translate(error: OpenAICompatibleError) -> ModelFailure:
+        if isinstance(error, OpenAICompatibleContextLength):
+            return ModelFailure(ErrorCategory.CONTEXT_LENGTH, status_code=error.status_code)
         if isinstance(error, OpenAICompatibleInvalidResponse):
             return ModelFailure(ErrorCategory.INVALID_RESPONSE)
         if isinstance(error, OpenAICompatibleTimeout):

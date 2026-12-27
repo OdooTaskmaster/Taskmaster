@@ -171,6 +171,33 @@ def test_recent_window_returns_only_last_turns_in_original_order(store: SQLiteDi
     assert [turn.turn_id for turn in wider] == [turns[1].turn_id, turns[2].turn_id, turns[3].turn_id]
 
 
+def test_retention_renews_on_new_turns_but_not_reads_or_retries(store: SQLiteDialogueStore, tmp_path: Path) -> None:
+    """Keep an active dialogue for 30 days after its last new turn; purge at the boundary."""
+    ttl: timedelta = timedelta(days=30)
+    dialogue: Dialogue = _start(store, ttl=ttl)
+    asked_at: datetime = _NOW + timedelta(days=29)
+    question: DialogueTurn = _ask(store, dialogue, now=asked_at, ttl=ttl)
+    assert question.expires_at == asked_at + ttl
+    answered_at: datetime = _NOW + timedelta(days=31)
+    answer: DialogueTurn = store.record_answer(
+        dialogue.dialogue_id, question.turn_id, _SCOPE, answer="A", provenance="p", now=answered_at, ttl=ttl,
+    )
+    expiry: datetime = answered_at + ttl
+    assert answer.expires_at == expiry
+    before: datetime = expiry - timedelta(microseconds=1)
+    assert store.record_answer(
+        dialogue.dialogue_id, question.turn_id, _SCOPE, answer="A", provenance="p", now=before, ttl=ttl,
+    ) == answer
+    assert [turn.turn_id for turn in store.recent_turns(dialogue.dialogue_id, _SCOPE, now=before, window=None)] == [
+        question.turn_id, answer.turn_id,
+    ]
+    assert store.latest_dialogue(_SCOPE, now=expiry) is None
+    store.purge_expired(now=expiry)
+    with sqlite3.connect(tmp_path / "dialogue.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM dialogue").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM dialogue_turn").fetchone() == (0,)
+
+
 def test_policy_clock_provenance_and_window_have_no_defaults(store: SQLiteDialogueStore) -> None:
     """Require explicit policy and cap opaque provenance bytes; returns None on success."""
     dialogue: Dialogue = _start(store)
@@ -197,6 +224,21 @@ def test_policy_clock_provenance_and_window_have_no_defaults(store: SQLiteDialog
     ):
         parameters = inspect.signature(method).parameters
         assert all(parameters[name].default is inspect.Parameter.empty for name in names)
+
+
+@pytest.mark.parametrize("old_days", [7, 90])
+def test_backfill_replaces_legacy_expiry(store: SQLiteDialogueStore, old_days: int) -> None:
+    """Recalculate from the last write, or creation if the dialogue is empty."""
+    old_ttl: timedelta = timedelta(days=old_days)
+    empty: Dialogue = _start(store, ttl=old_ttl)
+    active: Dialogue = _start(store, ttl=old_ttl)
+    written_at: datetime = _NOW + timedelta(days=1, microseconds=13)
+    _ask(store, active, now=written_at, ttl=old_ttl)
+    ttl: timedelta = timedelta(days=30)
+    store.backfill_expiry(ttl=ttl)
+    assert store.get_dialogue(empty.dialogue_id, _SCOPE, now=written_at).expires_at == _NOW + ttl
+    assert store.get_dialogue(active.dialogue_id, _SCOPE, now=written_at).expires_at == written_at + ttl
+    assert store.get_dialogue(active.dialogue_id, _SCOPE, now=written_at + ttl) is None
 
 
 @pytest.mark.parametrize(("overrides", "reason"), [

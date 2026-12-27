@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, TypedDict
 
-from .dialogue_provenance import Evidence
+from .dialogue_provenance import Evidence, MAX_EVIDENCE, collect_evidence
 from .model_port import ModelFailure
 from .risk_analysis_model import RiskAnalysisModel
 from .task_read_plan import ReadingContext, ReadRunStatus, TaskReadRun
@@ -27,6 +27,7 @@ class RiskAnalysis:
     status: AnalysisStatus
     facts: ReadingContext | None = None
     explanation: ReleasedResult | None = None
+    inherited: tuple[Evidence, ...] = ()
 
 
 class _State(TypedDict, total=False):
@@ -39,7 +40,7 @@ class _State(TypedDict, total=False):
 
 
 def analyze_risk(question: str, *, model: RiskAnalysisModel, reading: TaskReadRun,
-                 release: TaskResultRelease, inherited: tuple[Evidence, ...] = ()) -> RiskAnalysis:
+                 release: TaskResultRelease) -> RiskAnalysis:
     """Run one read-only graph with server-scoped readers and a fresh release gate.
 
     Example: analyze_risk('', model=model, reading=run, release=gate) defaults
@@ -70,7 +71,13 @@ def analyze_risk(question: str, *, model: RiskAnalysisModel, reading: TaskReadRu
         if map_status is ReadRunStatus.FAILED:
             return {"branch": "stop", "result": RiskAnalysis(AnalysisStatus.FAILED)}
         if reading_map is not None and reading_map.branches:
-            result = reading.execute(model.plan(question, context, reading_map))
+            plan = model.plan(question, context, reading_map)
+
+            def evidence_limit(candidate: ReadingContext) -> bool:
+                """Stop before a read would exceed the proof budget with prior model inputs."""
+                return len(collect_evidence(candidate, model.used_history_evidence)) >= MAX_EVIDENCE
+
+            result = reading.execute(plan, sufficient=evidence_limit)
             if result.status is ReadRunStatus.UNAVAILABLE:
                 return {"branch": "stop", "result": RiskAnalysis(AnalysisStatus.UNAVAILABLE)}
             if result.status in (ReadRunStatus.FAILED, ReadRunStatus.INVALID_PLAN):
@@ -86,10 +93,11 @@ def analyze_risk(question: str, *, model: RiskAnalysisModel, reading: TaskReadRu
 
     def verify(state: _State) -> _State:
         """Return facts only if the draft and every supplied projection pass the gate."""
+        inherited: tuple[Evidence, ...] = model.used_history_evidence
         verdict, output = (release.check(state["draft"], reading.context, inherited=inherited) if inherited
                            else release.check(state["draft"], reading.context))
         if verdict is ReleaseStatus.RELEASED and output is not None:
-            return {"result": RiskAnalysis(state["status"], reading.context, output)}
+            return {"result": RiskAnalysis(state["status"], reading.context, output, inherited)}
         status: AnalysisStatus = AnalysisStatus.UNAVAILABLE if verdict is ReleaseStatus.UNAVAILABLE else AnalysisStatus.FAILED
         return {"result": RiskAnalysis(status)}
 

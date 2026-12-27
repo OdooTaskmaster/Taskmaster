@@ -1,11 +1,13 @@
 """Translate bounded risk-analysis prompts into untrusted typed proposals."""
 
-from dataclasses import asdict
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import date
 import json
 
-from .model_port import ModelMessage, ModelPort, ModelRequest
+from .dialogue_provenance import Evidence, MAX_EVIDENCE, collect_evidence
+from .errors import ErrorCategory
+from .model_port import ModelFailure, ModelMessage, ModelPort, ModelRequest
 from .risk_analysis_signal import RiskSignal
 from .task_read_map import ReadTool, TaskReadingMap
 from .task_read_plan import ReadingContext, ReadStep
@@ -17,6 +19,17 @@ _SYSTEM: str = (
     "not a verified cause. Return only a JSON object conforming to the response specification. "
     "Use the user's language, or Russian if no question is given."
 )
+_OUTPUT_TOKENS: int = 1024
+_CHAT_OVERHEAD_TOKENS: int = 128
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTurn:
+    """Carry one authorized exchange; e.g. HistoryTurn("Why?", None) has no answer yet."""
+
+    question: str
+    answer: str | None
+    evidence: tuple[Evidence, ...] = ()
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -33,12 +46,60 @@ class RiskAnalysisModel:
     """Request a draft or a reading plan through the existing model port; never run tools."""
 
     def __init__(self, model: ModelPort, *, signal: RiskSignal | None = None,
-                 history: tuple[tuple[str, str], ...] = (), history_allowed: Callable[[], bool] | None = None) -> None:
+                 history: tuple[HistoryTurn, ...] = (),
+                 inputs_allowed: Callable[[tuple[Evidence, ...]], bool] | None = None,
+                 context_tokens: int | None = None) -> None:
         """Bind the model and optional reauthorized saved signal; construction makes no call."""
         self._model: ModelPort = model
         self._signal: RiskSignal | None = signal
-        self._history: tuple[tuple[str, str], ...] = history
-        self._history_allowed: Callable[[], bool] | None = history_allowed
+        self._history: tuple[HistoryTurn, ...] = history
+        self._inputs_allowed: Callable[[tuple[Evidence, ...]], bool] | None = inputs_allowed
+        self._context_tokens: int | None = context_tokens
+        self.used_history_evidence: tuple[Evidence, ...] = ()
+
+    def _send(self, system: str, payload: dict[str, object], current: tuple[Evidence, ...]) -> str:
+        """Send the newest fitting suffix, rechecking access before each attempt.
+
+        Example: _send(system, payload, current) removes the oldest turn first on overflow.
+        """
+        history: tuple[HistoryTurn, ...] = self._history
+        while True:
+            evidence: tuple[Evidence, ...] = tuple(dict.fromkeys(source for turn in history for source in turn.evidence))
+            inputs: tuple[Evidence, ...] = tuple(dict.fromkeys((*current, *self.used_history_evidence, *evidence)))
+            if len(inputs) > MAX_EVIDENCE:
+                if not history:
+                    raise ValueError("Risk analysis evidence exceeded its limit")
+                history = history[1:]
+                continue
+            if history:
+                payload["dialogue"] = [(turn.question, turn.answer) for turn in history]
+            else:
+                payload.pop("dialogue", None)
+            body: str = json.dumps(payload, ensure_ascii=False)
+            if history and self._context_tokens is not None:
+                # The endpoint does not expose a common tokenizer. UTF-8 bytes give a
+                # conservative estimate for byte-based tokenizers; reserve chat framing too.
+                estimate: int = len(system.encode("utf-8")) + len(body.encode("utf-8"))
+                if estimate + _OUTPUT_TOKENS + _CHAT_OVERHEAD_TOKENS > self._context_tokens:
+                    history = history[1:]
+                    continue
+            authorized: bool = not history if self._inputs_allowed is None else self._inputs_allowed(inputs)
+            if not authorized:
+                message: str = "Risk analysis evidence is no longer available"
+                raise ValueError(message)
+            request: ModelRequest = ModelRequest(
+                (ModelMessage("system", system), ModelMessage("user", body)),
+                response_format={"type": "json_object"}, max_tokens=_OUTPUT_TOKENS,
+            )
+            try:
+                content: str = self._model.complete(request).content
+            except ModelFailure as error:
+                if not history or error.category is not ErrorCategory.CONTEXT_LENGTH:
+                    raise
+                history = history[1:]
+                continue
+            self.used_history_evidence = tuple(dict.fromkeys((*self.used_history_evidence, *evidence)))
+            return content
 
     def _complete(self, specification: str, question: str, context: ReadingContext,
                   reading_map: TaskReadingMap | None = None) -> dict[str, object]:
@@ -48,18 +109,11 @@ class RiskAnalysisModel:
         payload: dict[str, object] = {"question": question, "evidence": json.loads(context.model_json)}
         if self._signal is not None:
             payload["signal_at_check"] = self._signal.model_data()
-        if self._history:
-            if self._history_allowed is None or not self._history_allowed():
-                raise ValueError("Prior dialogue evidence is no longer available")
-            payload["dialogue"] = self._history
         if reading_map is not None:
             payload["reading_map"] = asdict(reading_map)
-        request: ModelRequest = ModelRequest((
-            ModelMessage("system", f"{_SYSTEM}\nTreat signal_at_check as historical, not current. "
-                         f"Use dialogue only to understand the question, not as current evidence.\n{specification}"),
-            ModelMessage("user", json.dumps(payload, ensure_ascii=False)),
-        ), response_format={"type": "json_object"}, max_tokens=1024)
-        content: str = self._model.complete(request).content
+        system: str = (f"{_SYSTEM}\nTreat signal_at_check as historical, not current. "
+                       f"Use dialogue only to understand the question, not as current evidence.\n{specification}")
+        content: str = self._send(system, payload, collect_evidence(context))
         if type(content) is not str or len(content) > 8192:
             raise ValueError("Invalid risk analysis response")
         result: object = json.loads(content, object_pairs_hook=_unique_pairs)

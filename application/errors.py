@@ -15,6 +15,7 @@ class ErrorCategory(StrEnum):
     MISSING_MODEL = "missing_model"
     TIMEOUT = "timeout"
     INVALID_RESPONSE = "invalid_response"
+    CONTEXT_LENGTH = "context_length"
     PROVIDER_ERROR = "provider_error"
     TRANSPORT_ERROR = "transport_error"
     VALIDATION = "validation"
@@ -40,6 +41,7 @@ _USER_MESSAGES: dict[ErrorCategory, str] = {
     ErrorCategory.MISSING_MODEL: "Не выбрана модель.",
     ErrorCategory.TIMEOUT: "Модель не ответила вовремя. Повторите позже.",
     ErrorCategory.INVALID_RESPONSE: "Модель вернула неожиданный ответ.",
+    ErrorCategory.CONTEXT_LENGTH: "Запрос не помещается в контекст модели.",
     ErrorCategory.PROVIDER_ERROR: "Сервис модели временно недоступен.",
     ErrorCategory.TRANSPORT_ERROR: "Не удалось связаться с сервисом модели.",
     ErrorCategory.VALIDATION: "Запрос к модели составлен неверно.",
