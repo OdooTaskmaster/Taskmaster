@@ -50,6 +50,9 @@ def _access_refs(value: Projection, ids: tuple[int, ...]) -> AccessRefs:
     elif isinstance(value, Comments):
         groups["comment"] = ids
     elif isinstance(value, History):
+        if any(item.kind == "stage" and (type(item.old) is not int or type(item.new) is not int)
+               for item in value.transitions):
+            return ()
         for kind in ("stage", "state"):
             groups[f"tracking_{kind}"] = tuple(sorted({
                 int(item.source.split(":")[1]) for item in value.transitions if item.kind == kind
@@ -59,6 +62,8 @@ def _access_refs(value: Projection, ids: tuple[int, ...]) -> AccessRefs:
             for stage in (item.old, item.new) if type(stage) is int
         }))
     else:
+        if not ids or not value.totals:
+            return ()
         groups["line"] = ids
         groups["unit"] = tuple(total.unit_id for total in value.totals)
     return tuple((key, records) for key, records in groups.items() if records)

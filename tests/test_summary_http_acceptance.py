@@ -341,6 +341,17 @@ def test_history_checks_have_independent_budgets(controller: ModuleType, monkeyp
     assert [turn.answer for turn in history] == [""] * 5 + ["A5", "A6"]
     assert gate.check_history.call_count == 2
 
+    decoded: Mock = Mock(side_effect=lambda value: ((value, (("task", (9,)),)),))
+    monkeypatch.setattr(controller, "decode_evidence", decoded)
+    gate.authorized_sources.side_effect = lambda required, **_: required
+    history, incomplete = controller._authorized_history(tuple(turns), gate, limit=2)
+    assert [turn.question for turn in history] == ["Q5", "Q6"]
+    assert decoded.call_count == 2
+    gate.authorized_sources.assert_called_once()
+    gate.authorized_sources.side_effect = lambda required, **_: {item for item in required if item[0] != "e"}
+    history, incomplete = controller._authorized_history(tuple(turns), gate, limit=2)
+    assert [turn.question for turn in history] == ["Q3", "Q4"]
+
 
 def test_analysis_route_is_opt_in_and_withholds_denied_output(
     risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,

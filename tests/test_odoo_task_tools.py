@@ -86,6 +86,32 @@ def test_history_checks_original_ids_and_fields_in_batches(orm: tuple[MagicMock,
     messages.search_read.assert_called_once()
 
 
+def test_history_related_records_require_fields_and_timesheet_access(orm: tuple[MagicMock, dict[str, MagicMock]]) -> None:
+    """Revoke names, stage records and timesheets independently of other source IDs."""
+    _, models = orm
+    for model, rid in (("account.analytic.line", 23), ("uom.uom", 5)):
+        records: MagicMock = MagicMock()
+        models[model] = records
+        records.fields_get.side_effect = lambda *, allfields, attributes: dict.fromkeys(allfields)
+        records.with_context.return_value = records
+        records.search_read.return_value = [{"id": rid}]
+    models["mail.message"].search_read.return_value = [{"id": 13}]
+    models["project.project"].search_read.return_value = [{"id": 4}]
+    groups: dict[str, set[int]] = {
+        "user": {7}, "user_name": {7}, "stage": {1}, "tracking_stage": {13}, "tracking_state": {13},
+        "line": {23}, "unit": {5},
+    }
+    reader: OdooTaskSource = source(orm)
+    assert reader.visible_sources(groups) == {(key, rid) for key, ids in groups.items() for rid in ids}
+    for model in ("uom.uom", "project.task.type"):
+        models[model].with_context.assert_called_once_with(active_test=False)
+    assert ("allow_timesheets", "=", True) in models["project.project"].search_read.call_args.args[0]
+    models["res.users"].fields_get.side_effect = lambda **_: {"id": {}}
+    models["project.task.type"].has_access.return_value = False
+    models["project.project"].search_read.return_value = []
+    assert reader.visible_sources(groups) == {("user", 7), ("tracking_stage", 13), ("tracking_state", 13)}
+
+
 def test_pytz_style_timezone_uses_localize() -> None:
     class PytzStyle(tzinfo):
         def localize(self, value: datetime, is_dst: bool | None = None) -> datetime:

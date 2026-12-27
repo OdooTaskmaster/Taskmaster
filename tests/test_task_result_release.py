@@ -9,7 +9,7 @@ import pytest
 from application.audit import LOGGER_NAME
 from application.dialogue_provenance import collect_evidence, decode_evidence, encode_evidence
 from application.task_read_map import ReadScenario, ReadTool, TaskReadMap
-from application.task_read_plan import ReadStep, TaskReadRun
+from application.task_read_plan import ReadObservation, ReadingContext, ReadStep, TaskReadRun
 from application.task_read_tools import (
     Comment, Comments, History, ReadStatus, TaskCard, TaskReadTools, Transition, Worklog, WorklogEntry, WorklogTotal,
 )
@@ -145,6 +145,19 @@ def test_history_uses_permissions_while_live_reads_still_require_exact_values(mo
     assert not gate.check_history(collect_evidence(previous))
     visible.difference_update({entry for entry in visible if entry[0] == "comment"})
     assert not gate.check_history(proof)
+
+
+@pytest.mark.parametrize(("step", "value"), [
+    (WORKLOG, Worklog((WorklogTotal(1, "Hours", Decimal(0)),), (), True)),
+    (HISTORY, History((Transition(DAY, "stage", None, 2, "mail.message:17"),), True)),
+])
+def test_incomplete_record_ids_fall_back_to_exact_replay(step, value):
+    """Keep ambiguous historical projections verifiable without partial authorization."""
+    observation = ReadObservation.capture(step, value)
+    assert observation is not None
+    proof = collect_evidence(ReadingContext((observation,)), historical=True)
+    assert isinstance(proof[0][1], str)
+    assert decode_evidence(encode_evidence(proof)) == proof
 
 
 def test_dialogue_evidence_blocks_reuse_and_release_after_revocation():

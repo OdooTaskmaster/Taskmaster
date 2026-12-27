@@ -87,25 +87,32 @@ def _authorized_history(
     answers: dict[str, DialogueTurn] = {
         turn.question_turn_id: turn for turn in turns if turn.question_turn_id is not None
     }
-    proofs: dict[str, tuple[Evidence, ...]] = {}
-    required: set[Evidence] = set()
-    for key, answer in answers.items():
-        try:
-            proof: tuple[Evidence, ...] = decode_evidence(answer.provenance or "")
-        except (ValueError, RecursionError):
-            continue
-        proofs[key] = proof
-        required.update(item for item in proof if not isinstance(item[1], str))
+    questions: list[DialogueTurn] = [t for t in reversed(turns) if t.kind is DialogueTurnKind.QUESTION]
+    batch_size: int = limit or len(questions) or 1
     checked: dict[tuple[Evidence, ...], bool] = {}
     history: list[HistoryTurn] = []
     deadline: float = monotonic() + _HISTORY_SECONDS
-    allowed: set[Evidence] = gate.authorized_sources(required, deadline=deadline) if required else set()
     incomplete: bool = False
-    for turn in reversed(turns):
+    for index, turn in enumerate(questions):
         if len(history) == limit:
             break
-        if turn.kind is not DialogueTurnKind.QUESTION:
-            continue
+        if index % batch_size == 0:
+            proofs: dict[str, tuple[Evidence, ...]] = {}
+            required: set[Evidence] = set()
+            for candidate in questions[index:index + batch_size]:
+                if monotonic() >= deadline:
+                    incomplete = True
+                    break
+                saved: DialogueTurn | None = answers.get(candidate.turn_id)
+                if saved is None:
+                    continue
+                try:
+                    proof: tuple[Evidence, ...] = decode_evidence(saved.provenance or "")
+                except (ValueError, RecursionError):
+                    continue
+                proofs[candidate.turn_id] = proof
+                required.update(item for item in proof if not isinstance(item[1], str))
+            allowed: set[Evidence] = gate.authorized_sources(required, deadline=deadline) if required else set()
         answer: DialogueTurn | None = answers.get(turn.turn_id)
         if answer is None:
             history.append(HistoryTurn(turn.body, None))
