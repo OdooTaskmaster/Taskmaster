@@ -94,6 +94,19 @@ def collect(store, plan=(COMMENTS,), initial=((CARD, CARD_VALUE),)):
     return run.execute(plan).context, tools
 
 
+def test_scope_reopens_card_and_denies_revocation_or_timeout() -> None:
+    """Check scope without evidence using current visibility and a fresh deadline."""
+    store: Store = Store()
+    gate: TaskResultRelease = TaskResultRelease(store.fresh, clock=store.clock)
+    assert gate.check_scope()
+    store.project_visible = False
+    assert not gate.check_scope()
+    store.project_visible = True
+    store.close_duration = 2.0
+    assert not gate.check_scope()
+    assert store.fresh_calls == ["open", "card", "close"] * 3
+
+
 def test_success_rechecks_initial_and_uncited_evidence_in_one_fresh_read_session():
     store = Store()
     context, _ = collect(store)

@@ -25,13 +25,25 @@ _SCOPE_FILTER: str = (
 )
 
 
+def _policy_value(name: str, default: int, maximum: int) -> int:
+    """Read a bounded positive setting; e.g. _policy_value('LIMIT', 10, 12) defaults to 10."""
+    try:
+        value: int = int(environ.get(name) or str(default))
+    except ValueError:
+        raise ValueError(f"Invalid {name}") from None
+    if not 1 <= value <= maximum:
+        raise ValueError(f"Invalid {name}")
+    return value
+
+
 def dialogue_retention() -> timedelta:
     """Return configured retention; dialogue_retention() defaults to 30 days."""
-    days: int = int(environ.get("TASKMASTER_DIALOGUE_RETENTION_DAYS") or "30")
-    if not 1 <= days <= 365:
-        message: str = "Invalid dialogue retention"
-        raise ValueError(message)
-    return timedelta(days=days)
+    return timedelta(days=_policy_value("TASKMASTER_DIALOGUE_RETENTION_DAYS", 30, 365))
+
+
+def dialogue_window() -> int:
+    """Cap legacy windows at ten exchanges; dialogue_window() defaults to 10."""
+    return min(10, _policy_value("TASKMASTER_DIALOGUE_WINDOW", 10, 12))
 
 
 class DialogueTurnKind(StrEnum):
@@ -194,10 +206,15 @@ class SQLiteDialogueStore:
         return value.astimezone(UTC)
 
     @staticmethod
-    def _expiry(now: datetime, ttl: timedelta) -> datetime:
-        """Require an explicit positive retention window; an invalid TTL raises ValueError."""
+    def _validate_ttl(ttl: timedelta) -> None:
+        """Require a positive duration; _validate_ttl(timedelta(0)) raises ValueError."""
         if not isinstance(ttl, timedelta) or ttl <= timedelta(0):
             raise ValueError("The dialogue TTL must be a positive explicit timedelta.")
+
+    @classmethod
+    def _expiry(cls, now: datetime, ttl: timedelta) -> datetime:
+        """Return the deadline; _expiry(now, timedelta(days=1)) adds one day."""
+        cls._validate_ttl(ttl)
         return now + ttl
 
     @staticmethod
@@ -258,6 +275,7 @@ class SQLiteDialogueStore:
 
     def backfill_expiry(self, *, ttl: timedelta) -> None:
         """Set legacy deadlines from the latest write; backfill_expiry(ttl=timedelta(days=30))."""
+        self._validate_ttl(ttl)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             rows: list[sqlite3.Row] = connection.execute("""
@@ -267,10 +285,13 @@ class SQLiteDialogueStore:
                 ) AS last_write
                 FROM dialogue
             """).fetchall()
-            deadlines: list[tuple[str, str]] = [
-                (self._time_text(self._expiry(datetime.fromisoformat(row["last_write"]), ttl)), row["dialogue_id"])
-                for row in rows
-            ]
+            deadlines: list[tuple[str, str]] = []
+            try:
+                for row in rows:
+                    last_write: datetime = self._aware_time(datetime.fromisoformat(row["last_write"]), "last write")
+                    deadlines.append((self._time_text(last_write + ttl), row["dialogue_id"]))
+            except (TypeError, ValueError, OverflowError):
+                raise StateStoreError() from None
             connection.executemany("UPDATE dialogue SET expires_at = ? WHERE dialogue_id = ?", deadlines)
 
     @classmethod

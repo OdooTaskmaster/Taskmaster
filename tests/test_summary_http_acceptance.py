@@ -295,6 +295,43 @@ def test_recipient_selection_requires_authorized_saved_card(
     assert not controller.request.session
 
 
+def test_history_checks_have_independent_budgets(controller: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep slow authorized pairs in order and verify each distinct proof once."""
+    clock: float = 100.0
+    turns: list[SimpleNamespace] = []
+    for index, proof in enumerate(("a", "b", "broken", "c", "d", "e", "e")):
+        turns.extend((
+            SimpleNamespace(kind=controller.DialogueTurnKind.QUESTION, turn_id=index, question_turn_id=None,
+                            body=f"Q{index}"),
+            SimpleNamespace(kind=controller.DialogueTurnKind.ANSWER, question_turn_id=index, provenance=proof,
+                            body=f"A{index}"),
+        ))
+
+    def decode(value: str) -> tuple[str]:
+        """Reject the malformed proof fixture."""
+        if value == "broken":
+            raise ValueError
+        return (value,)
+
+    def verify(_proof: tuple[str], *, deadline: float | None = None) -> bool:
+        """Charge 600 ms per proof without sleeping."""
+        nonlocal clock
+        clock += 0.6
+        return deadline is None or clock < deadline
+
+    monkeypatch.setattr(controller, "monotonic", lambda: clock, raising=False)
+    monkeypatch.setattr(controller, "decode_evidence", decode)
+    gate: Mock = Mock()
+    gate.check_history.side_effect = verify
+    assert [turn.question for turn in controller._authorized_history(tuple(turns), gate)] == [
+        "Q0", "Q1", "Q3", "Q4", "Q5", "Q6",
+    ]
+    assert gate.check_history.call_count == 5
+    gate.reset_mock()
+    assert [turn.question for turn in controller._authorized_history(tuple(turns), gate, limit=2)] == ["Q5", "Q6"]
+    gate.check_history.assert_called_once()
+
+
 def test_analysis_route_is_opt_in_and_withholds_denied_output(
     risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -336,6 +373,7 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
         revoked.setattr(controller.SQLiteDialogueStore, "record_answer", persist_then_revoke)
         _, withheld, _ = risk_case.routes.risk_analysis(**args)
         assert withheld["analysis_text"] is None and withheld["analysis_failed"]
+        assert withheld["history_turns"] == [(args["question"], None)]
     gate.check_history.return_value = True
     _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=args["result_id"], dialogue_id=withheld["dialogue_id"])
     assert reopened["analysis_text"] == explanation.text

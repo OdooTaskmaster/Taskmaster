@@ -6,7 +6,6 @@ from importlib import import_module
 from logging import Logger, getLogger
 from os import environ
 from pathlib import Path
-from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -27,7 +26,7 @@ from ..adapters.odoo_task_reader import readable_projects
 from ..adapters.odoo_task_tools import OdooTaskSource
 from ..adapters.rabbitmq import RabbitQueue
 from ..adapters.sqlite_dialogue_store import (
-    Dialogue, DialogueScope, DialogueTurn, DialogueTurnKind, SQLiteDialogueStore, dialogue_retention,
+    Dialogue, DialogueScope, DialogueTurn, DialogueTurnKind, SQLiteDialogueStore, dialogue_retention, dialogue_window,
 )
 from ..adapters.sqlite_state_store import SQLiteStateStore
 from ..application.operation_store import Operation, OperationState, StateConflict, StateStoreError, valid_company_ids
@@ -55,7 +54,6 @@ _MAX_ODOO_ID: int = 2**31 - 1
 _PREVIEW_SIZE: int = 7
 _SLOT_NAMESPACE: int = 0x544D5253
 _MAX_SLOTS: int = 32
-_MAX_DIALOGUE_TURNS: int = 10
 _RISK_LABELS: dict[str, str] = {
     "RR-01": "Просроченные задачи",
     "RR-02": "Близкий срок без движения",
@@ -77,7 +75,7 @@ def _answer_text(text: str) -> str:
 
 
 def _authorized_history(
-    turns: tuple[DialogueTurn, ...], gate: TaskResultRelease,
+    turns: tuple[DialogueTurn, ...], gate: TaskResultRelease, *, limit: int | None = None,
 ) -> list[HistoryTurn]:
     """Return authorized question/answer pairs in question order, with replay evidence.
 
@@ -89,8 +87,9 @@ def _authorized_history(
     }
     checked: dict[tuple[Evidence, ...], bool] = {}
     history: list[HistoryTurn] = []
-    deadline: float = monotonic() + 2.0
     for turn in reversed(turns):
+        if len(history) == limit:
+            break
         if turn.kind is not DialogueTurnKind.QUESTION:
             continue
         answer: DialogueTurn | None = answers.get(turn.turn_id)
@@ -102,7 +101,7 @@ def _authorized_history(
         except (ValueError, RecursionError):
             continue
         if proof not in checked:
-            checked[proof] = monotonic() < deadline and gate.check_history(proof, deadline=deadline)
+            checked[proof] = gate.check_history(proof)
         if checked[proof]:
             history.append(HistoryTurn(turn.body, answer.body, proof))
     history.reverse()
@@ -455,10 +454,7 @@ class SummaryController(Controller):
                         and prepared.snapshot is not None and prepared.row is not None):
                     gate: TaskResultRelease = prepared.gate
                     path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
-                    window: int = int(environ.get("TASKMASTER_DIALOGUE_WINDOW") or str(_MAX_DIALOGUE_TURNS))
-                    if not 1 <= window <= 12:
-                        raise ValueError("Invalid dialogue policy")
-                    window = min(window, _MAX_DIALOGUE_TURNS)
+                    window: int = dialogue_window()
                     ttl: timedelta = dialogue_retention()
                     scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
                     now: datetime = datetime.now(UTC)
@@ -487,7 +483,7 @@ class SummaryController(Controller):
                             dialogue_id, scope, question=question or "Объяснить сигнал", now=datetime.now(UTC), ttl=ttl,
                         )
                         dialogue_expires_at = accepted.expires_at
-                        model_history: tuple[HistoryTurn, ...] = tuple(_authorized_history(turns, gate)[-window:])
+                        model_history: tuple[HistoryTurn, ...] = tuple(_authorized_history(turns, gate, limit=window))
                         answer_evidence: tuple[Evidence, ...] = ()
                         try:
                             settings: ModelSettings = load_settings()
@@ -524,6 +520,7 @@ class SummaryController(Controller):
                     if question is not None and not analysis_failed and not gate.check_history(answer_evidence):
                         analysis = None
                         analysis_failed = True
+                        visible_turns.append((accepted.body, None))
                     if datetime.now(UTC) >= dialogue_expires_at:
                         return not_found() if question is not None else self._show_risk_detail(
                             project_id, task_id, result_id, expanded,

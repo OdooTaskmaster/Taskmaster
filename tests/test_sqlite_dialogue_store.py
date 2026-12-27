@@ -11,6 +11,7 @@ import pytest
 
 from adapters.sqlite_dialogue_store import (
     MAX_PROVENANCE_BYTES, Dialogue, DialogueScope, DialogueTurn, DialogueTurnKind, SQLiteDialogueStore,
+    dialogue_retention, dialogue_window,
 )
 from application.operation_store import StateConflict, StateStoreError
 
@@ -36,6 +37,46 @@ def _ask(store: SQLiteDialogueStore, dialogue: Dialogue, question: str = "Why is
          now: datetime = _NOW, ttl: timedelta = _TTL) -> DialogueTurn:
     """Append one accepted question; _ask(store, dialogue) returns its turn."""
     return store.add_question(dialogue.dialogue_id, dialogue.scope, question=question, now=now, ttl=ttl)
+
+
+@pytest.mark.parametrize(("days", "window", "expected"), [
+    ("", "", (30, 10)), ("1", "1", (1, 1)), ("365", "11", (365, 10)), ("30", "12", (30, 10)),
+])
+def test_dialogue_policy(monkeypatch: pytest.MonkeyPatch, days: str, window: str, expected: tuple[int, int]) -> None:
+    """Check defaults, bounds and the legacy window cap."""
+    monkeypatch.setenv("TASKMASTER_DIALOGUE_RETENTION_DAYS", days)
+    monkeypatch.setenv("TASKMASTER_DIALOGUE_WINDOW", window)
+    assert (dialogue_retention().days, dialogue_window()) == expected
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("RETENTION_DAYS", "0"), ("RETENTION_DAYS", "366"), ("RETENTION_DAYS", "bad-setting"),
+    ("WINDOW", "0"), ("WINDOW", "13"), ("WINDOW", "bad-setting"),
+])
+def test_invalid_policy_hides_input(monkeypatch: pytest.MonkeyPatch, setting: str, value: str) -> None:
+    """Reject invalid configuration without including its contents."""
+    name: str = f"TASKMASTER_DIALOGUE_{setting}"
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=f"^Invalid {name}$"):
+        (dialogue_window if setting == "WINDOW" else dialogue_retention)()
+
+
+@pytest.mark.parametrize("days", [0, -1])
+def test_backfill_validates_empty_store(store: SQLiteDialogueStore, days: int) -> None:
+    """Reject a nonpositive retention period even before the first write."""
+    with pytest.raises(ValueError):
+        store.backfill_expiry(ttl=timedelta(days=days))
+
+
+@pytest.mark.parametrize("stamp", ["invalid", "2026-11-27T12:00:00", "9999-12-31T23:59:59+00:00"])
+def test_backfill_rejects_bad_clock(store: SQLiteDialogueStore, tmp_path: Path, stamp: str) -> None:
+    """Abort migration on corrupt, naive or overflowing write times."""
+    _ask(store, _start(store))
+    with sqlite3.connect(tmp_path / "dialogue.sqlite3") as connection:
+        connection.execute("UPDATE dialogue_turn SET created_at = ?", (stamp,))
+    with pytest.raises(StateStoreError) as error:
+        store.backfill_expiry(ttl=_TTL)
+    assert stamp not in str(error.value)
 
 
 def test_question_survives_alone_and_answer_is_chronological(store: SQLiteDialogueStore, tmp_path: Path) -> None:
