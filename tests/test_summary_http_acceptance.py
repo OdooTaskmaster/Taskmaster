@@ -323,13 +323,22 @@ def test_history_checks_have_independent_budgets(controller: ModuleType, monkeyp
     monkeypatch.setattr(controller, "decode_evidence", decode)
     gate: Mock = Mock()
     gate.check_history.side_effect = verify
-    assert [turn.question for turn in controller._authorized_history(tuple(turns), gate)] == [
+    history, incomplete = controller._authorized_history(tuple(turns), gate)
+    assert not incomplete
+    assert [turn.question for turn in history] == [
         "Q0", "Q1", "Q3", "Q4", "Q5", "Q6",
     ]
     assert gate.check_history.call_count == 5
     gate.reset_mock()
-    assert [turn.question for turn in controller._authorized_history(tuple(turns), gate, limit=2)] == ["Q5", "Q6"]
+    history, incomplete = controller._authorized_history(tuple(turns), gate, limit=2)
+    assert not incomplete
+    assert [turn.question for turn in history] == ["Q5", "Q6"]
     gate.check_history.assert_called_once()
+    gate.reset_mock()
+    monkeypatch.setattr(controller, "_HISTORY_SECONDS", 1.0)
+    history, incomplete = controller._authorized_history(tuple(turns), gate)
+    assert incomplete and [turn.question for turn in history] == ["Q5", "Q6"]
+    assert gate.check_history.call_count == 2
 
 
 def test_analysis_route_is_opt_in_and_withholds_denied_output(
@@ -357,6 +366,11 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
     context = SimpleNamespace(observations=(SimpleNamespace(step=provenance.ReadStep(provenance.ReadTool.CARD),
                                                            encoded=b"{}"),))
     graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.ANSWERED, context, explanation)
+    gate.check_scope.return_value = False
+    _, denied = risk_case.routes.risk_analysis(**args)
+    assert denied["status"] == 404
+    assert not controller.state_path("qa").with_suffix(".dialogue.sqlite3").exists()
+    gate.check_scope.return_value = True
     _, detail, _ = risk_case.routes.risk_analysis(**args)
     assert detail["analysis"] is explanation
     assert detail["analysis_text"] == explanation.text

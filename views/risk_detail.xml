@@ -131,6 +131,9 @@
                                 <p id="risk-analysis-state" class="risk-notice" role="status" aria-live="polite" hidden="hidden">Агент разбирает риск… Это может занять около минуты. Не закрывайте страницу.</p>
                                 <p t-if="dialogue_url"><a t-att-href="dialogue_url">Открыть сохранённый диалог</a></p>
                                 <p t-elif="dialogue_recovery_url"><a t-att-href="dialogue_recovery_url">Открыть последний диалог</a></p>
+                                <div t-if="history_incomplete" role="status" class="risk-notice">
+                                    Не удалось вовремя проверить всю историю. Часть диалога могла не попасть в разбор или на экран.
+                                </div>
                                 <div t-if="analysis_failed" role="alert" class="risk-notice risk-notice-error">
                                     <h3>Выжимка не получена</h3>
                                     <p>Не удалось получить проверенный ответ. Повторите запрос. Причиной может быть ошибка модели, нехватка данных или изменение доступа к источникам.</p>

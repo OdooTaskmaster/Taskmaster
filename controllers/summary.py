@@ -6,6 +6,7 @@ from importlib import import_module
 from logging import Logger, getLogger
 from os import environ
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -54,6 +55,7 @@ _MAX_ODOO_ID: int = 2**31 - 1
 _PREVIEW_SIZE: int = 7
 _SLOT_NAMESPACE: int = 0x544D5253
 _MAX_SLOTS: int = 32
+_HISTORY_SECONDS: float = 5.0
 _RISK_LABELS: dict[str, str] = {
     "RR-01": "Просроченные задачи",
     "RR-02": "Близкий срок без движения",
@@ -76,10 +78,10 @@ def _answer_text(text: str) -> str:
 
 def _authorized_history(
     turns: tuple[DialogueTurn, ...], gate: TaskResultRelease, *, limit: int | None = None,
-) -> list[HistoryTurn]:
-    """Return authorized question/answer pairs in question order, with replay evidence.
+) -> tuple[list[HistoryTurn], bool]:
+    """Return ordered authorized exchanges and whether verification ran out of time.
 
-    Example: _authorized_history((question,), gate) returns [HistoryTurn(question.body, None)].
+    Example: _authorized_history((question,), gate) returns ([HistoryTurn(question.body, None)], False).
     A pair with an unverifiable answer is omitted as a unit.
     """
     answers: dict[str, DialogueTurn] = {
@@ -87,8 +89,13 @@ def _authorized_history(
     }
     checked: dict[tuple[Evidence, ...], bool] = {}
     history: list[HistoryTurn] = []
+    deadline: float = monotonic() + _HISTORY_SECONDS
+    incomplete: bool = False
     for turn in reversed(turns):
         if len(history) == limit:
+            break
+        if monotonic() >= deadline:
+            incomplete = True
             break
         if turn.kind is not DialogueTurnKind.QUESTION:
             continue
@@ -101,11 +108,14 @@ def _authorized_history(
         except (ValueError, RecursionError):
             continue
         if proof not in checked:
-            checked[proof] = gate.check_history(proof)
+            checked[proof] = gate.check_history(proof, deadline=deadline)
+            if monotonic() >= deadline:
+                incomplete = True
+                break
         if checked[proof]:
             history.append(HistoryTurn(turn.body, answer.body, proof))
     history.reverse()
-    return history
+    return history, incomplete
 
 
 def _display_date(value: date | datetime) -> str:
@@ -437,6 +447,7 @@ class SummaryController(Controller):
             dialogue_id, recover_dialogue = "", False
         dialogue_url: str | None = None
         analysis_failed: bool = False
+        history_incomplete: bool = False
         visible_turns: list[tuple[str, str | None]] = []
         if (question is not None or dialogue_id or recover_dialogue) and store is not None:
             try:
@@ -460,6 +471,8 @@ class SummaryController(Controller):
                     now: datetime = datetime.now(UTC)
                     if question is None and not path.is_file():
                         return not_found()
+                    if question is not None and not gate.check_scope():
+                        return not_found()
                     dialogues: SQLiteDialogueStore = SQLiteDialogueStore(path, read_only=question is None)
                     dialogue: Dialogue | None
                     if dialogue_id:
@@ -476,21 +489,20 @@ class SummaryController(Controller):
                         "dialogue_id": dialogue_id, "result_id": result_id, "expanded": expanded,
                     })
                     if question is not None:
-                        if not gate.check_scope():
-                            return not_found()
                         turns: tuple[DialogueTurn, ...] = dialogues.recent_turns(dialogue_id, scope, now=now, window=None)
                         accepted: DialogueTurn = dialogues.add_question(
                             dialogue_id, scope, question=question or "Объяснить сигнал", now=datetime.now(UTC), ttl=ttl,
                         )
                         dialogue_expires_at = accepted.expires_at
-                        model_history: tuple[HistoryTurn, ...] = tuple(_authorized_history(turns, gate, limit=window))
+                        model_history: list[HistoryTurn]
+                        model_history, history_incomplete = _authorized_history(turns, gate, limit=window)
                         answer_evidence: tuple[Evidence, ...] = ()
                         try:
                             settings: ModelSettings = load_settings()
                             model: RiskAnalysisModel = RiskAnalysisModel(
                                 OpenAICompatibleModelAdapter(settings),
                                 signal=RiskSignal.from_saved(prepared.snapshot, prepared.row),
-                                history=model_history, context_tokens=settings.context_tokens,
+                                history=tuple(model_history), context_tokens=settings.context_tokens,
                                 inputs_allowed=lambda evidence: datetime.now(UTC) < dialogue_expires_at
                                 and gate.check_scope() and gate.check_history(evidence),
                             )
@@ -514,7 +526,11 @@ class SummaryController(Controller):
                     if question is not None and not analysis_failed:
                         turns = tuple(turn for turn in turns
                                       if accepted.turn_id not in (turn.turn_id, turn.question_turn_id))
-                    visible_turns = [(turn.question, turn.answer) for turn in _authorized_history(turns, gate)]
+                    display_history: list[HistoryTurn]
+                    display_incomplete: bool
+                    display_history, display_incomplete = _authorized_history(turns, gate)
+                    history_incomplete = history_incomplete or display_incomplete
+                    visible_turns = [(turn.question, turn.answer) for turn in display_history]
                     if not gate.check_scope():
                         return not_found()
                     if question is not None and not analysis_failed and not gate.check_history(answer_evidence):
@@ -577,6 +593,7 @@ class SummaryController(Controller):
             "analysis": None if analysis is None else analysis.explanation,
             "analysis_failed": analysis_failed, "dialogue_id": dialogue_id, "dialogue_url": dialogue_url,
             "dialogue_turns": visible_turns,
+            "history_incomplete": history_incomplete,
             "history_turns": history_turns, "analysis_text": answer_text,
             "analysis_question": question if question is not None else (visible_turns[-1][0] if visible_turns else ""),
             "display_date": _display_date,
