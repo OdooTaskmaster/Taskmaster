@@ -27,6 +27,43 @@ from .task_read_tools import (
 )
 
 Projection = TaskCard | Description | History | Comments | Worklog
+type AccessRefs = tuple[tuple[str, tuple[int, ...]], ...]
+
+
+def _access_refs(value: Projection, ids: tuple[int, ...]) -> AccessRefs:
+    """Keep record IDs and fixed field groups for later authorization; e.g. _access_refs(card, (9,))."""
+    groups: dict[str, tuple[int, ...]] = {}
+    if isinstance(value, TaskCard):
+        groups["task"] = ids
+        if value.name is not None:
+            groups["name"] = ids
+        if value.state is not None:
+            groups["state"] = ids
+        if value.deadline_known:
+            groups["date_deadline"] = ids
+        if value.assignees is not None:
+            groups["user_ids"] = ids
+            groups["user"] = tuple(user.user_id for user in value.assignees)
+            groups["user_name"] = tuple(user.user_id for user in value.assignees if user.name is not None)
+    elif isinstance(value, Description):
+        groups["description"] = ids
+    elif isinstance(value, Comments):
+        groups["comment"] = ids
+    elif isinstance(value, History):
+        for kind in ("stage", "state"):
+            groups[f"tracking_{kind}"] = tuple(sorted({
+                int(item.source.split(":")[1]) for item in value.transitions if item.kind == kind
+            }))
+        groups["stage"] = tuple(sorted({
+            stage for item in value.transitions if item.kind == "stage"
+            for stage in (item.old, item.new) if type(stage) is int
+        }))
+    else:
+        groups["line"] = ids
+        groups["unit"] = tuple(total.unit_id for total in value.totals)
+    return tuple((key, records) for key, records in groups.items() if records)
+
+
 _SOURCE_ROUTES: dict[ReadTool, tuple[str, str]] = {
     ReadTool.CARD: (r"/odoo/project\.task/", "/odoo/project.task/"),
     ReadTool.DESCRIPTION: (r"/odoo/project\.task/", "/odoo/project.task/"),
@@ -120,6 +157,7 @@ class ReadObservation:
     step: ReadStep
     encoded: bytes
     citations: tuple[tuple[str, str], ...]
+    access: AccessRefs = ()
 
     @classmethod
     def capture(cls, step: ReadStep, value: Projection | None) -> "ReadObservation | None":
@@ -157,7 +195,8 @@ class ReadObservation:
             {"step": asdict(step), "data": asdict(value)}, default=_json_value,
             ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True,
         ).encode("utf-8")
-        return cls(step, encoded, tuple(citations.items()))
+        ids: tuple[int, ...] = tuple(int(link.rsplit("/", 1)[1]) for link in citations.values())
+        return cls(step, encoded, tuple(citations.items()), _access_refs(value, ids))
 
 
 @dataclass(frozen=True, slots=True)

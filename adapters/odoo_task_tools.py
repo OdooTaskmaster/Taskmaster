@@ -102,6 +102,60 @@ class OdooTaskSource:
             return ReadStatus.UNAVAILABLE, None
         return ReadStatus.AVAILABLE, rows[0]
 
+    def visible_sources(self, groups: dict[str, set[int]]) -> set[tuple[str, int]]:
+        """Authorize grouped historical IDs in this task; e.g. visible_sources({'comment': {17}}).
+
+        Use only fixed model/field mappings and recipient record rules. Read no historical text.
+        """
+        from .odoo_task_activity import COMMENT_MESSAGE_TYPES, _readable  # noqa: PLC0415
+
+        if self._read(())[1] is None:
+            return set()
+        allowed: set[tuple[str, int]] = set()
+        task_fields: set[str] = {"name", "state", "date_deadline", "user_ids", "description", "stage_id"}
+        visible: set[str] = set(self._env["project.task"].fields_get(
+            allfields=tuple(task_fields), attributes=("type",),
+        ))
+        for key in ("task", "name", "state", "date_deadline", "user_ids", "description"):
+            if self._task_id in groups.get(key, ()) and (key == "task" or key in visible):
+                allowed.add((key, self._task_id))
+
+        def include(key: str, model: str, fields: tuple[str, ...], domain: list[tuple[str, str, object]]) -> None:
+            """Add readable IDs to the result; e.g. include('user', 'res.users', ('id',), [])."""
+            ids: set[int] = groups.get(key, set())
+            if not ids:
+                return
+            records: BaseModel = self._env[model]
+            if not _readable(records, fields) or not records.has_access("read"):
+                return
+            if key in ("stage", "unit"):
+                records = records.with_context(active_test=False)
+            rows: list[dict[str, object]] = records.search_read(
+                [("id", "in", sorted(ids)), *domain], fields=["id"], load=None,
+            )
+            allowed.update((key, row["id"]) for row in rows if row["id"] in ids)
+
+        include("user", "res.users", ("id",), [])
+        include("user_name", "res.users", ("id", "name"), [])
+        message_domain: list[tuple[str, str, object]] = [
+            ("model", "=", "project.task"), ("res_id", "=", self._task_id),
+        ]
+        include("comment", "mail.message", ("id", "date", "body"),
+                [*message_domain, ("message_type", "in", list(COMMENT_MESSAGE_TYPES))])
+        for key, field in (("tracking_stage", "stage_id"), ("tracking_state", "state")):
+            if field in visible:
+                include(key, "mail.message", ("id", "date"), message_domain)
+        include("stage", "project.task.type", ("id",), [])
+        if groups.get("line"):
+            projects: BaseModel = self._env["project.project"]
+            if _readable(projects, ("allow_timesheets", "company_id")) and projects.search_read(
+                [("id", "=", self._project_id), ("allow_timesheets", "=", True)], fields=["id"], limit=1,
+            ):
+                include("line", "account.analytic.line", ("id", "date", "unit_amount", "product_uom_id",
+                        "task_id", "project_id"), [("project_id", "=", self._project_id), ("task_id", "=", self._task_id)])
+                include("unit", "uom.uom", ("id", "name"), [])
+        return allowed
+
     def read_types(self) -> tuple[ReadStatus, tuple["ReadTool", ...] | None]:
         """Describe current read capabilities without source rows; e.g. source.read_types().
 

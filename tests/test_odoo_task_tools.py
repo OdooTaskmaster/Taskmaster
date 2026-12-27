@@ -70,6 +70,22 @@ def source(orm: tuple[MagicMock, dict[str, MagicMock]]) -> OdooTaskSource:
     return OdooTaskSource(orm[0], project_id=4, task_id=9, timezone=UTC)
 
 
+def test_history_checks_original_ids_and_fields_in_batches(orm: tuple[MagicMock, dict[str, MagicMock]]) -> None:
+    """Keep edited sources visible while excluding missing records and restricted fields."""
+    _, models = orm
+    messages: MagicMock = models["mail.message"]
+    messages.search_read.return_value = [{"id": 13}]
+    groups: dict[str, set[int]] = {"task": {9, 10}, "comment": {13, 14}, "description": {9}}
+    reader: OdooTaskSource = source(orm)
+    assert reader.visible_sources(groups) == {("task", 9), ("description", 9), ("comment", 13)}
+    messages.search_read.assert_called_once()
+    assert messages.search_read.call_args.kwargs["fields"] == ["id"]
+    assert ("res_id", "=", 9) in messages.search_read.call_args.args[0]
+    messages.fields_get.side_effect = lambda **_: {"id": {}, "date": {}}
+    assert reader.visible_sources(groups) == {("task", 9), ("description", 9)}
+    messages.search_read.assert_called_once()
+
+
 def test_pytz_style_timezone_uses_localize() -> None:
     class PytzStyle(tzinfo):
         def localize(self, value: datetime, is_dst: bool | None = None) -> datetime:

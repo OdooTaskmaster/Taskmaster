@@ -130,6 +130,23 @@ def test_revoke_only_uncited_comment_after_read_blocks_all_free_text():
     assert store.fresh_calls == ["open", "card", "comments", "close"]
 
 
+def test_history_uses_permissions_while_live_reads_still_require_exact_values(monkeypatch):
+    """Keep an edited comment as history until its ID becomes inaccessible."""
+    store: Store = Store()
+    previous, _ = collect(store)
+    proof = decode_evidence(encode_evidence(collect_evidence(previous, historical=True)))
+    gate: TaskResultRelease = TaskResultRelease(store.fresh)
+    visible: set[tuple[str, int]] = {("task", 9), ("name", 9), ("comment", 17)}
+    monkeypatch.setattr(TaskReadTools, "visible_sources", lambda self, groups: visible)
+    monkeypatch.setattr(Snapshot, "comments", lambda *_: (
+        ReadStatus.AVAILABLE, Comments((Comment(DAY, "Updated", MESSAGE),), False, False),
+    ))
+    assert gate.check_history(proof)
+    assert not gate.check_history(collect_evidence(previous))
+    visible.difference_update({entry for entry in visible if entry[0] == "comment"})
+    assert not gate.check_history(proof)
+
+
 def test_dialogue_evidence_blocks_reuse_and_release_after_revocation():
     """Revalidate inherited uncited data before model reuse and before release."""
     store: Store = Store()

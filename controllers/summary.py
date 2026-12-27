@@ -82,20 +82,27 @@ def _authorized_history(
     """Return ordered authorized exchanges and whether verification ran out of time.
 
     Example: _authorized_history((question,), gate) returns ([HistoryTurn(question.body, None)], False).
-    A pair with an unverifiable answer is omitted as a unit.
+    A limited model window omits denied pairs. The UI keeps the question with an empty answer marker.
     """
     answers: dict[str, DialogueTurn] = {
         turn.question_turn_id: turn for turn in turns if turn.question_turn_id is not None
     }
+    proofs: dict[str, tuple[Evidence, ...]] = {}
+    required: set[Evidence] = set()
+    for key, answer in answers.items():
+        try:
+            proof: tuple[Evidence, ...] = decode_evidence(answer.provenance or "")
+        except (ValueError, RecursionError):
+            continue
+        proofs[key] = proof
+        required.update(item for item in proof if not isinstance(item[1], str))
     checked: dict[tuple[Evidence, ...], bool] = {}
     history: list[HistoryTurn] = []
     deadline: float = monotonic() + _HISTORY_SECONDS
+    allowed: set[Evidence] = gate.authorized_sources(required, deadline=deadline) if required else set()
     incomplete: bool = False
     for turn in reversed(turns):
         if len(history) == limit:
-            break
-        if monotonic() >= deadline:
-            incomplete = True
             break
         if turn.kind is not DialogueTurnKind.QUESTION:
             continue
@@ -103,17 +110,20 @@ def _authorized_history(
         if answer is None:
             history.append(HistoryTurn(turn.body, None))
             continue
-        try:
-            proof: tuple[Evidence, ...] = decode_evidence(answer.provenance or "")
-        except (ValueError, RecursionError):
-            continue
-        if proof not in checked:
-            checked[proof] = gate.check_history(proof, deadline=deadline)
+        proof = proofs.get(turn.turn_id, ())
+        legacy: tuple[Evidence, ...] = tuple(item for item in proof if isinstance(item[1], str))
+        if monotonic() >= deadline:
+            incomplete = True
+        if not incomplete and legacy and legacy not in checked:
+            checked[legacy] = gate.check_history(legacy, deadline=deadline)
             if monotonic() >= deadline:
                 incomplete = True
-                break
-        if checked[proof]:
+        if not incomplete and proof and (not legacy or checked[legacy]) and all(
+            item in allowed for item in proof if not isinstance(item[1], str)
+        ):
             history.append(HistoryTurn(turn.body, answer.body, proof))
+        elif limit is None:
+            history.append(HistoryTurn(turn.body, ""))
     history.reverse()
     return history, incomplete
 
@@ -445,7 +455,19 @@ class SummaryController(Controller):
         analysis_enabled: bool = environ.get("TASKMASTER_ENABLE_RISK_ANALYSIS") == "1"
         if not analysis_enabled and question is None:
             dialogue_id, recover_dialogue = "", False
-        dialogue_url: str | None = None
+        if analysis_enabled and question is None and not dialogue_id and not recover_dialogue:
+            path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
+            if path.is_file():
+                try:
+                    latest: Dialogue | None = SQLiteDialogueStore(path, read_only=True).latest_dialogue(
+                        DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids)),
+                        now=datetime.now(UTC),
+                    )
+                    if latest is not None:
+                        dialogue_id = latest.dialogue_id
+                except (ValueError, StateStoreError, StateConflict):
+                    pass
+        dialogue_open: bool = False
         analysis_failed: bool = False
         history_incomplete: bool = False
         visible_turns: list[tuple[str, str | None]] = []
@@ -464,7 +486,7 @@ class SummaryController(Controller):
                 if (prepared.status is PrepareStatus.READY and prepared.run is not None and prepared.gate is not None
                         and prepared.snapshot is not None and prepared.row is not None):
                     gate: TaskResultRelease = prepared.gate
-                    path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
+                    path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
                     window: int = dialogue_window()
                     ttl: timedelta = dialogue_retention()
                     scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
@@ -485,9 +507,7 @@ class SummaryController(Controller):
                         return not_found()
                     dialogue_id = dialogue.dialogue_id
                     dialogue_expires_at: datetime = dialogue.expires_at
-                    dialogue_url = f"{_MENU}/{project_id}/tasks/{task_id}?" + urlencode({
-                        "dialogue_id": dialogue_id, "result_id": result_id, "expanded": expanded,
-                    })
+                    dialogue_open = True
                     if question is not None:
                         turns: tuple[DialogueTurn, ...] = dialogues.recent_turns(dialogue_id, scope, now=now, window=None)
                         accepted: DialogueTurn = dialogues.add_question(
@@ -513,9 +533,12 @@ class SummaryController(Controller):
                                 if analysis.facts is None:
                                     raise ValueError("Missing evidence for dialogue answer")
                                 answer_evidence = collect_evidence(analysis.facts, analysis.inherited)
+                                historical: tuple[Evidence, ...] = collect_evidence(
+                                    analysis.facts, analysis.inherited, historical=True,
+                                )
                                 recorded: DialogueTurn = dialogues.record_answer(dialogue_id, accepted.turn_id, scope,
                                     answer=analysis.explanation.text,
-                                    provenance=encode_evidence(answer_evidence),
+                                    provenance=encode_evidence(historical),
                                     now=datetime.now(UTC), ttl=ttl)
                                 dialogue_expires_at = recorded.expires_at
                         except (ModelFailure, ValueError, StateStoreError, StateConflict):
@@ -536,7 +559,7 @@ class SummaryController(Controller):
                     if question is not None and not analysis_failed and not gate.check_history(answer_evidence):
                         analysis = None
                         analysis_failed = True
-                        visible_turns.append((accepted.body, None))
+                        visible_turns.append((accepted.body, ""))
                     if datetime.now(UTC) >= dialogue_expires_at:
                         return not_found() if question is not None else self._show_risk_detail(
                             project_id, task_id, result_id, expanded,
@@ -547,39 +570,13 @@ class SummaryController(Controller):
                 analysis = None
                 analysis_failed = True
                 visible_turns.clear()
-            if analysis_failed and dialogue_url is None:
+            if analysis_failed and not dialogue_open:
                 return request.make_response("Не удалось выполнить разбор риска.", status=503, headers=_HEADERS)
-        answer_text: str | None = None
-        history_turns: list[tuple[str, str | None]] = list(visible_turns)
         if analysis is not None and analysis.explanation is not None:
-            answer_text = _answer_text(analysis.explanation.text)
-        elif question is None and visible_turns:
-            latest_answer: str | None = visible_turns[-1][1]
-            if latest_answer:
-                answer_text = _answer_text(latest_answer)
-                history_turns = history_turns[:-1]
-            else:
-                analysis_failed = True
+            visible_turns.append((accepted.body, analysis.explanation.text))
         elif question is None and dialogue_id:
-            analysis_failed = True
-        # Preserve questions while hiding repeated boilerplate from the old demo model.
-        history_turns = [(q, "" if a and a.strip() == _DEMO_ANSWER else a) for q, a in history_turns]
-        recovery_url: str | None = None
-        dialogue_path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
-        if analysis_enabled and dialogue_url is None and dialogue_path.is_file():
-            try:
-                recovery_scope: DialogueScope = DialogueScope(
-                    env.uid, project_id, task_id, result_id, tuple(env.companies.ids),
-                )
-                latest_dialogue = SQLiteDialogueStore(dialogue_path, read_only=True).latest_dialogue(
-                    recovery_scope, now=datetime.now(UTC),
-                )
-                if latest_dialogue is not None:
-                    recovery_url = f"{_MENU}/{project_id}/tasks/{task_id}?" + urlencode({
-                        "result_id": result_id, "expanded": expanded, "dialogue_id": latest_dialogue.dialogue_id,
-                    })
-            except (ValueError, StateStoreError, StateConflict):
-                recovery_url = None
+            analysis_failed = not visible_turns or not visible_turns[-1][1]
+        history_turns: list[tuple[str, str | None]] = [(q, _answer_text(a) if a else a) for q, a in visible_turns]
         return request.render(f"{_MODULE}.risk_detail", {
             "row": row, "checked_at": saved.checked_at.astimezone(UTC),
             "historical_deadline": historical_deadline,
@@ -591,13 +588,10 @@ class SummaryController(Controller):
             "analysis_url": f"{_MENU}/{project_id}/tasks/{task_id}/analyze",
             "analysis_result_id": result_id, "analysis_expanded": "1" if expanded == "1" else "0",
             "analysis": None if analysis is None else analysis.explanation,
-            "analysis_failed": analysis_failed, "dialogue_id": dialogue_id, "dialogue_url": dialogue_url,
-            "dialogue_turns": visible_turns,
+            "analysis_failed": analysis_failed, "dialogue_id": dialogue_id,
             "history_incomplete": history_incomplete,
-            "history_turns": history_turns, "analysis_text": answer_text,
-            "analysis_question": question if question is not None else (visible_turns[-1][0] if visible_turns else ""),
+            "history_turns": history_turns,
             "display_date": _display_date,
-            "dialogue_recovery_url": recovery_url,
             "recipients": recipients if recipient_status is ReadStatus.AVAILABLE else None,
             "recipients_complete": recipients_complete, "selected_recipient": selected_recipient,
             "recipient_error": recipient_error, "recipient_check_failed": check_status is ReadStatus.FAILED,

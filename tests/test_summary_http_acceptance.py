@@ -307,11 +307,11 @@ def test_history_checks_have_independent_budgets(controller: ModuleType, monkeyp
                             body=f"A{index}"),
         ))
 
-    def decode(value: str) -> tuple[str]:
+    def decode(value: str) -> tuple[tuple[str, str]]:
         """Reject the malformed proof fixture."""
         if value == "broken":
             raise ValueError
-        return (value,)
+        return (("legacy", value),)
 
     def verify(_proof: tuple[str], *, deadline: float | None = None) -> bool:
         """Charge 600 ms per proof without sleeping."""
@@ -326,7 +326,7 @@ def test_history_checks_have_independent_budgets(controller: ModuleType, monkeyp
     history, incomplete = controller._authorized_history(tuple(turns), gate)
     assert not incomplete
     assert [turn.question for turn in history] == [
-        "Q0", "Q1", "Q3", "Q4", "Q5", "Q6",
+        "Q0", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6",
     ]
     assert gate.check_history.call_count == 5
     gate.reset_mock()
@@ -337,7 +337,8 @@ def test_history_checks_have_independent_budgets(controller: ModuleType, monkeyp
     gate.reset_mock()
     monkeypatch.setattr(controller, "_HISTORY_SECONDS", 1.0)
     history, incomplete = controller._authorized_history(tuple(turns), gate)
-    assert incomplete and [turn.question for turn in history] == ["Q5", "Q6"]
+    assert incomplete and [turn.question for turn in history] == [f"Q{i}" for i in range(7)]
+    assert [turn.answer for turn in history] == [""] * 5 + ["A5", "A6"]
     assert gate.check_history.call_count == 2
 
 
@@ -364,7 +365,8 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
     explanation: SimpleNamespace = SimpleNamespace(text="Подтверждённый срок прошёл.", links=())
     provenance = import_module(f"{controller.__package__.rsplit('.', 1)[0]}.application.dialogue_provenance")
     context = SimpleNamespace(observations=(SimpleNamespace(step=provenance.ReadStep(provenance.ReadTool.CARD),
-                                                           encoded=b"{}"),))
+                                                           encoded=b"{}", access=(("task", (9,)),)),))
+    gate.authorized_sources.side_effect = lambda required, **_: required
     graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.ANSWERED, context, explanation)
     gate.check_scope.return_value = False
     _, denied = risk_case.routes.risk_analysis(**args)
@@ -373,7 +375,7 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
     gate.check_scope.return_value = True
     _, detail, _ = risk_case.routes.risk_analysis(**args)
     assert detail["analysis"] is explanation
-    assert detail["analysis_text"] == explanation.text
+    assert detail["history_turns"] == [(args["question"], explanation.text)]
     assert graph.call_args.args == (args["question"],)
     original_write = controller.SQLiteDialogueStore.record_answer
 
@@ -386,11 +388,16 @@ def test_analysis_route_is_opt_in_and_withholds_denied_output(
     with monkeypatch.context() as revoked:
         revoked.setattr(controller.SQLiteDialogueStore, "record_answer", persist_then_revoke)
         _, withheld, _ = risk_case.routes.risk_analysis(**args)
-        assert withheld["analysis_text"] is None and withheld["analysis_failed"]
-        assert withheld["history_turns"] == [(args["question"], None)]
+        assert withheld["analysis"] is None and withheld["analysis_failed"]
+        assert withheld["history_turns"] == [(args["question"], "")]
     gate.check_history.return_value = True
+    gate.authorized_sources.side_effect = lambda required, **_: set()
+    _, denied_page, _ = risk_case.routes.risk_detail(4, 9, result_id=args["result_id"], dialogue_id=withheld["dialogue_id"])
+    assert denied_page["history_turns"] == [(args["question"], "")]
+    assert explanation.text not in str(denied_page)
+    gate.authorized_sources.side_effect = lambda required, **_: required
     _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=args["result_id"], dialogue_id=withheld["dialogue_id"])
-    assert reopened["analysis_text"] == explanation.text
+    assert reopened["history_turns"] == [(args["question"], explanation.text)]
     graph.return_value = controller.RiskAnalysis(controller.AnalysisStatus.UNAVAILABLE)
     _, options = risk_case.routes.risk_analysis(**args)
     assert options["status"] == 404
@@ -417,14 +424,15 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
     key: str = risk_case.saved.result_id
     _, page, _ = risk_case.routes.risk_analysis(4, 9, result_id=key, question="Why?")
     dialogue_id: str = page["dialogue_id"]
-    assert page["analysis_failed"] and page["dialogue_turns"] == [("Why?", None)]
+    assert page["analysis_failed"] and page["history_turns"] == [("Why?", None)]
     _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=key, recover_dialogue="1")
-    assert reopened["dialogue_id"] == dialogue_id and reopened["dialogue_turns"] == [("Why?", None)]
-    assert reopened["analysis_failed"] and reopened["analysis_text"] is None
+    assert reopened["dialogue_id"] == dialogue_id and reopened["history_turns"] == [("Why?", None)]
+    assert reopened["analysis_failed"] and reopened["analysis"] is None
     _, card_with_history, _ = risk_case.routes.risk_detail(4, 9, result_id=key)
-    assert "dialogue_id=" + dialogue_id in card_with_history["dialogue_recovery_url"]
+    assert card_with_history["dialogue_id"] == dialogue_id
+    assert card_with_history["history_turns"] == [("Why?", None)]
     _, another_card, _ = risk_case.routes.risk_detail(4, 10, result_id=key)
-    assert another_card["dialogue_recovery_url"] is None
+    assert not another_card["dialogue_id"]
     store = controller.SQLiteDialogueStore(controller.state_path("qa").with_suffix(".dialogue.sqlite3"))
     scope = controller.DialogueScope(7, 4, 9, key, (3, 1))
     now: datetime = datetime.now(UTC)
@@ -434,8 +442,7 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
                         now=now, ttl=timedelta(days=7))
     gate.check_history.return_value = True
     _, recovered, _ = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue_id)
-    assert recovered["analysis_text"] == "Previously visible evidence"
-    assert recovered["history_turns"] == []
+    assert recovered["history_turns"] == [("Why?", "Previously visible evidence")]
     monkeypatch.setattr(controller, "list_draft_recipients", Mock(
         return_value=(controller.ReadStatus.AVAILABLE, (controller.TaskAssignee(11, "Исполнитель"),), False),
     ))
@@ -444,12 +451,12 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
     _, after_selection, _ = risk_case.routes.select_recipient(4, 9, result_id=key, dialogue_id=dialogue_id, recipient_id="11")
     assert after_selection["selected_recipient"] == 11
     assert after_selection["dialogue_id"] == dialogue_id
-    assert after_selection["analysis_text"] == "Previously visible evidence"
+    assert after_selection["history_turns"] == [("Why?", "Previously visible evidence")]
     graph.assert_not_called()
     gate.check_history.return_value = False
     _, withheld, _ = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue_id)
-    assert withheld["analysis_failed"] and withheld["analysis_text"] is None
-    assert withheld["history_turns"] == []
+    assert withheld["analysis_failed"] and withheld["analysis"] is None
+    assert withheld["history_turns"] == [("Why?", "")]
     gate.check_history.return_value = True
     model_type: Mock = Mock()
     monkeypatch.setattr(controller, "RiskAnalysisModel", model_type)
@@ -463,7 +470,7 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
     gate.check_history.return_value = False
     gate.check_history.reset_mock()
     _, revoked, _ = risk_case.routes.risk_detail(4, 9, result_id=key, dialogue_id=dialogue_id)
-    assert revoked["dialogue_turns"] == [("What changed?", None)]
+    assert revoked["history_turns"] == [("Why?", ""), ("What changed?", None)]
     gate.check_history.assert_called_once()
     risk_case.routes.risk_analysis(4, 9, result_id=key, dialogue_id=dialogue_id, question="Continue?")
     prior, = model_type.call_args.kwargs["history"]

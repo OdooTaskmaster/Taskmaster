@@ -102,7 +102,6 @@ body:has(> .risk-workspace) { margin: 0; }
 .risk-analysis-answer { padding-block: 1rem; }
 .risk-analysis-answer p { white-space: pre-wrap; font-size: 1rem; color: var(--risk-text); overflow-wrap: anywhere; }
 .risk-dialogue-history { margin-top: 1.5rem; border-top: 1px solid var(--risk-border); padding-top: 1rem; }
-.risk-dialogue-history summary { cursor: pointer; font-weight: 600; }
 .risk-dialogue-history article { padding-block: 0.75rem; border-bottom: 1px solid var(--risk-border); }
 .risk-overdue { color: #9a352d; font-weight: 600; }
 
