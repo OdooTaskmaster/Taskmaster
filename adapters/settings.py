@@ -12,6 +12,7 @@ API_KEY_VARIABLE: str = "TASKMASTER_MODEL_API_KEY"
 BASE_URL_VARIABLE: str = "TASKMASTER_MODEL_BASE_URL"
 MODEL_VARIABLE: str = "TASKMASTER_MODEL"
 TIMEOUT_VARIABLE: str = "TASKMASTER_MODEL_TIMEOUT_SECONDS"
+CONTEXT_VARIABLE: str = "TASKMASTER_MODEL_CONTEXT_TOKENS"
 
 
 class Secret:
@@ -54,6 +55,7 @@ class ModelSettings:
     base_url: str
     model: str
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    context_tokens: int | None = None
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> ModelSettings:
@@ -77,11 +79,21 @@ def load_settings(environ: Mapping[str, str] | None = None) -> ModelSettings:
     raw_model: str = (source.get(MODEL_VARIABLE) or "").strip()
     if not raw_model:
         raise ModelFailure(ErrorCategory.MISSING_MODEL)
+    raw_context: str = (source.get(CONTEXT_VARIABLE) or "").strip()
+    context_tokens: int | None = None
+    if raw_context:
+        try:
+            context_tokens = int(raw_context)
+        except ValueError:
+            raise ModelFailure(ErrorCategory.VALIDATION) from None
+        if context_tokens <= 0:
+            raise ModelFailure(ErrorCategory.VALIDATION)
     return ModelSettings(
         api_key=Secret(raw_key),
         base_url=raw_base_url,
         model=raw_model,
         timeout_seconds=_positive_int(source.get(TIMEOUT_VARIABLE), DEFAULT_TIMEOUT_SECONDS),
+        context_tokens=context_tokens,
     )
 
 

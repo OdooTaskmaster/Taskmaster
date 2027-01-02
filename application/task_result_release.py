@@ -107,8 +107,35 @@ class TaskResultRelease:
             return outcome, None
         return outcome, ReleasedResult(draft.text, tuple(links))
 
+    @staticmethod
+    def _allowed_refs(tools: TaskReadTools, evidence: set[Evidence]) -> set[Evidence]:
+        """Resolve distinct source groups once per transaction; e.g. _allowed_refs(tools, set()) returns set()."""
+        groups: dict[str, set[int]] = {}
+        for _, refs in evidence:
+            if not isinstance(refs, str):
+                for key, ids in refs:
+                    groups.setdefault(key, set()).update(ids)
+        if not groups:
+            return set()
+        visible: set[tuple[str, int]] = tools.visible_sources(groups)
+        return {
+            (step, refs) for step, refs in evidence if refs and not isinstance(refs, str)
+            and all((key, rid) in visible for key, ids in refs for rid in ids)
+        }
+
+    def authorized_sources(self, evidence: set[Evidence], *, deadline: float) -> set[Evidence]:
+        """Check historical references in one fresh scope; authorized_sources(set(), deadline=now) returns set()."""
+        if not evidence or self._clock() >= deadline:
+            return set()
+        try:
+            with self._fresh_tools() as tools:
+                allowed: set[Evidence] = self._allowed_refs(tools, evidence)
+        except Exception:  # noqa: BLE001
+            return set()
+        return allowed if self._clock() < deadline else set()
+
     def check_history(self, inherited: tuple[Evidence, ...], *, deadline: float | None = None) -> bool:
-        """Recheck prior reply fingerprints with an optional shared monotonic deadline.
+        """Check source permissions and live or legacy fingerprints within the deadline.
 
         Example: check_history(()) denies empty evidence.
         """
@@ -116,6 +143,16 @@ class TaskResultRelease:
         if deadline is not None:
             local_deadline = min(local_deadline, deadline)
         return bool(inherited) and self._verify(None, inherited, local_deadline) is ReleaseStatus.RELEASED
+
+    def check_scope(self) -> bool:
+        """Check the selected card in a fresh transaction, even for a question without sources."""
+        deadline: float = self._clock() + self._seconds
+        try:
+            with self._fresh_tools() as tools:
+                status, card = tools.read_task_card()
+        except Exception:  # noqa: BLE001
+            return False
+        return status is ReadStatus.AVAILABLE and card is not None and self._clock() < deadline
 
     def _verify(self, context: ReadingContext | None, inherited: tuple[Evidence, ...], deadline: float) -> ReleaseStatus:
         """Replay current and inherited reads in one fresh scope; return RELEASED only if all match."""
@@ -142,9 +179,13 @@ class TaskResultRelease:
                     seen.add((item.step, sha256(item.encoded).hexdigest()))
                 else:
                     outcome = ReleaseStatus.RELEASED
+                    seen.update(self._allowed_refs(tools, set(inherited)))
                     for step, digest in inherited:
                         if (step, digest) in seen:
                             continue
+                        if not isinstance(digest, str):
+                            outcome = ReleaseStatus.UNAVAILABLE
+                            break
                         if self._clock() >= deadline:
                             outcome = ReleaseStatus.TIME_LIMIT
                             break

@@ -11,6 +11,7 @@ import pytest
 
 from adapters.sqlite_dialogue_store import (
     MAX_PROVENANCE_BYTES, Dialogue, DialogueScope, DialogueTurn, DialogueTurnKind, SQLiteDialogueStore,
+    dialogue_retention, dialogue_window,
 )
 from application.operation_store import StateConflict, StateStoreError
 
@@ -36,6 +37,46 @@ def _ask(store: SQLiteDialogueStore, dialogue: Dialogue, question: str = "Why is
          now: datetime = _NOW, ttl: timedelta = _TTL) -> DialogueTurn:
     """Append one accepted question; _ask(store, dialogue) returns its turn."""
     return store.add_question(dialogue.dialogue_id, dialogue.scope, question=question, now=now, ttl=ttl)
+
+
+@pytest.mark.parametrize(("days", "window", "expected"), [
+    ("", "", (30, 10)), ("1", "1", (1, 1)), ("365", "11", (365, 10)), ("30", "12", (30, 10)),
+])
+def test_dialogue_policy(monkeypatch: pytest.MonkeyPatch, days: str, window: str, expected: tuple[int, int]) -> None:
+    """Check defaults, bounds and the legacy window cap."""
+    monkeypatch.setenv("TASKMASTER_DIALOGUE_RETENTION_DAYS", days)
+    monkeypatch.setenv("TASKMASTER_DIALOGUE_WINDOW", window)
+    assert (dialogue_retention().days, dialogue_window()) == expected
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("RETENTION_DAYS", "0"), ("RETENTION_DAYS", "366"), ("RETENTION_DAYS", "bad-setting"),
+    ("WINDOW", "0"), ("WINDOW", "13"), ("WINDOW", "bad-setting"),
+])
+def test_invalid_policy_hides_input(monkeypatch: pytest.MonkeyPatch, setting: str, value: str) -> None:
+    """Reject invalid configuration without including its contents."""
+    name: str = f"TASKMASTER_DIALOGUE_{setting}"
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=f"^Invalid {name}$"):
+        (dialogue_window if setting == "WINDOW" else dialogue_retention)()
+
+
+@pytest.mark.parametrize("days", [0, -1])
+def test_backfill_validates_empty_store(store: SQLiteDialogueStore, days: int) -> None:
+    """Reject a nonpositive retention period even before the first write."""
+    with pytest.raises(ValueError):
+        store.backfill_expiry(ttl=timedelta(days=days))
+
+
+@pytest.mark.parametrize("stamp", ["invalid", "2026-11-27T12:00:00", "9999-12-31T23:59:59+00:00"])
+def test_backfill_rejects_bad_clock(store: SQLiteDialogueStore, tmp_path: Path, stamp: str) -> None:
+    """Abort migration on corrupt, naive or overflowing write times."""
+    _ask(store, _start(store))
+    with sqlite3.connect(tmp_path / "dialogue.sqlite3") as connection:
+        connection.execute("UPDATE dialogue_turn SET created_at = ?", (stamp,))
+    with pytest.raises(StateStoreError) as error:
+        store.backfill_expiry(ttl=_TTL)
+    assert stamp not in str(error.value)
 
 
 def test_question_survives_alone_and_answer_is_chronological(store: SQLiteDialogueStore, tmp_path: Path) -> None:
@@ -171,6 +212,33 @@ def test_recent_window_returns_only_last_turns_in_original_order(store: SQLiteDi
     assert [turn.turn_id for turn in wider] == [turns[1].turn_id, turns[2].turn_id, turns[3].turn_id]
 
 
+def test_retention_renews_on_new_turns_but_not_reads_or_retries(store: SQLiteDialogueStore, tmp_path: Path) -> None:
+    """Keep an active dialogue for 30 days after its last new turn; purge at the boundary."""
+    ttl: timedelta = timedelta(days=30)
+    dialogue: Dialogue = _start(store, ttl=ttl)
+    asked_at: datetime = _NOW + timedelta(days=29)
+    question: DialogueTurn = _ask(store, dialogue, now=asked_at, ttl=ttl)
+    assert question.expires_at == asked_at + ttl
+    answered_at: datetime = _NOW + timedelta(days=31)
+    answer: DialogueTurn = store.record_answer(
+        dialogue.dialogue_id, question.turn_id, _SCOPE, answer="A", provenance="p", now=answered_at, ttl=ttl,
+    )
+    expiry: datetime = answered_at + ttl
+    assert answer.expires_at == expiry
+    before: datetime = expiry - timedelta(microseconds=1)
+    assert store.record_answer(
+        dialogue.dialogue_id, question.turn_id, _SCOPE, answer="A", provenance="p", now=before, ttl=ttl,
+    ) == answer
+    assert [turn.turn_id for turn in store.recent_turns(dialogue.dialogue_id, _SCOPE, now=before, window=None)] == [
+        question.turn_id, answer.turn_id,
+    ]
+    assert store.latest_dialogue(_SCOPE, now=expiry) is None
+    store.purge_expired(now=expiry)
+    with sqlite3.connect(tmp_path / "dialogue.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM dialogue").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM dialogue_turn").fetchone() == (0,)
+
+
 def test_policy_clock_provenance_and_window_have_no_defaults(store: SQLiteDialogueStore) -> None:
     """Require explicit policy and cap opaque provenance bytes; returns None on success."""
     dialogue: Dialogue = _start(store)
@@ -197,6 +265,21 @@ def test_policy_clock_provenance_and_window_have_no_defaults(store: SQLiteDialog
     ):
         parameters = inspect.signature(method).parameters
         assert all(parameters[name].default is inspect.Parameter.empty for name in names)
+
+
+@pytest.mark.parametrize("old_days", [7, 90])
+def test_backfill_replaces_legacy_expiry(store: SQLiteDialogueStore, old_days: int) -> None:
+    """Recalculate from the last write, or creation if the dialogue is empty."""
+    old_ttl: timedelta = timedelta(days=old_days)
+    empty: Dialogue = _start(store, ttl=old_ttl)
+    active: Dialogue = _start(store, ttl=old_ttl)
+    written_at: datetime = _NOW + timedelta(days=1, microseconds=13)
+    _ask(store, active, now=written_at, ttl=old_ttl)
+    ttl: timedelta = timedelta(days=30)
+    store.backfill_expiry(ttl=ttl)
+    assert store.get_dialogue(empty.dialogue_id, _SCOPE, now=written_at).expires_at == _NOW + ttl
+    assert store.get_dialogue(active.dialogue_id, _SCOPE, now=written_at).expires_at == written_at + ttl
+    assert store.get_dialogue(active.dialogue_id, _SCOPE, now=written_at + ttl) is None
 
 
 @pytest.mark.parametrize(("overrides", "reason"), [

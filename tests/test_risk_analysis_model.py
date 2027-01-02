@@ -6,8 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from application.model_port import ModelResponse
-from application.risk_analysis_model import RiskAnalysisModel
+from application.dialogue_provenance import Evidence, collect_evidence
+from application.errors import ErrorCategory
+from application.model_port import ModelFailure, ModelResponse
+from application.risk_analysis_model import HistoryTurn, RiskAnalysisModel
 from application.risk_analysis_signal import RiskSignal
 from application.task_read_map import ReadBranch, ReadScenario, ReadTool, TaskReadingMap
 from application.task_read_plan import ReadingContext, ReadObservation, ReadStep
@@ -67,6 +69,59 @@ def test_plan_accepts_only_typed_branch_arguments() -> None:
     assert RiskAnalysisModel(model).plan("", _CONTEXT, _MAP) == (
         ReadStep(ReadTool.COMMENTS, date(2026, 11, 24), date(2026, 11, 27), 2),
     )
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_model_keeps_newest_fitting_history_and_its_provenance(configured: bool) -> None:
+    """Trim entire old turns on a known budget or a structured rejection from the model."""
+    old: Evidence = (ReadStep(ReadTool.DESCRIPTION), "a" * 64)
+    new: Evidence = (ReadStep(ReadTool.CARD), "b" * 64)
+    model: Mock = Mock()
+    response: ModelResponse = ModelResponse('{"need_data":true}', "synthetic")
+    model.complete.side_effect = [response] if configured else [ModelFailure(ErrorCategory.CONTEXT_LENGTH), response]
+    authorized: Mock = Mock(return_value=True)
+    adapter: RiskAnalysisModel = RiskAnalysisModel(
+        model, history=(HistoryTurn("Старый", "я" * 3000, (old,)), HistoryTurn("Новый", "Ответ", (new,)),
+                        HistoryTurn("Прерванный", None)),
+        inputs_allowed=authorized, context_tokens=2500 if configured else None,
+    )
+    assert adapter.assess("Теперь?", _CONTEXT) is None
+    assert model.complete.call_count == (1 if configured else 2)
+    assert authorized.call_args.args == (collect_evidence(_CONTEXT, (new,)),)
+    assert adapter.used_history_evidence == (new,)
+    payload = json.loads(model.complete.call_args.args[0].messages[1].content)
+    assert payload["question"] == "Теперь?"
+    assert payload["evidence"] == json.loads(_CONTEXT.model_json)
+    assert payload["dialogue"] == [["Новый", "Ответ"], ["Прерванный", None]]
+
+
+def test_context_retry_does_not_send_history_after_revocation() -> None:
+    """Recheck authorization before sending a smaller context to the provider."""
+    model: Mock = Mock()
+    model.complete.side_effect = ModelFailure(ErrorCategory.CONTEXT_LENGTH)
+    adapter: RiskAnalysisModel = RiskAnalysisModel(
+        model, history=(HistoryTurn("First", None), HistoryTurn("Second", None)),
+        inputs_allowed=Mock(side_effect=[True, False]),
+    )
+    with pytest.raises(ValueError):
+        adapter.assess("Continue?", _CONTEXT)
+    model.complete.assert_called_once()
+
+
+def test_history_with_eight_sources_fits_a_card_only_request() -> None:
+    """Keep the newest exchange when its evidence fits alongside the actual card read."""
+    new: tuple[Evidence, ...] = tuple(
+        (ReadStep(ReadTool.CARD), f"{index:064x}") for index in range(8)
+    )
+    model: Mock = Mock()
+    model.complete.return_value = ModelResponse('{"text":"Answer","citations":[]}', "synthetic")
+    adapter: RiskAnalysisModel = RiskAnalysisModel(
+        model, history=(HistoryTurn("Newest", "Prior answer", new),), inputs_allowed=Mock(return_value=True),
+        context_tokens=10_000,
+    )
+    assert adapter.assess("Continue?", _CONTEXT) == ModelDraft("Answer", ())
+    assert json.loads(model.complete.call_args.args[0].messages[1].content)["dialogue"] == [["Newest", "Prior answer"]]
+    assert adapter.used_history_evidence == new
 
 
 @pytest.mark.parametrize("body", [

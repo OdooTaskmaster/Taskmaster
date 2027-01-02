@@ -299,6 +299,22 @@ def test_client_maps_connection_error_without_status() -> None:
     assert raised.value.message == "ошибка сервиса модели"
 
 
+@pytest.mark.parametrize(("response", "category"), [
+    (FakeResponse(400, payload={"error": {"code": "context_length_exceeded"}}), ErrorCategory.CONTEXT_LENGTH),
+    (FakeResponse(400, payload={"error": {"code": "bad_request"}}), ErrorCategory.PROVIDER_ERROR),
+    (FakeResponse(400, json_error=ValueError("not JSON")), ErrorCategory.PROVIDER_ERROR),
+    (FakeResponse(413, payload={"error": {"code": "context_length_exceeded"}}), ErrorCategory.PROVIDER_ERROR),
+])
+def test_context_overflow_at_model_port(response: FakeResponse, category: ErrorCategory) -> None:
+    """Allow shrinking history only for an explicit context overflow."""
+    adapter: OpenAICompatibleModelAdapter = OpenAICompatibleModelAdapter(
+        _settings(), transport=_client(FakeSession(response)),
+    )
+    with pytest.raises(ModelFailure) as raised:
+        adapter.complete(ModelRequest((ModelMessage("user", "ping"),)))
+    assert raised.value.category == category
+
+
 def test_client_hides_provider_error_message() -> None:
     response = FakeResponse(429, payload={"error": {"message": "slow down"}})
 
@@ -503,6 +519,21 @@ def test_incomplete_settings_are_rejected(
         load_settings(environ)
 
     assert raised.value.category == category
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "invalid", " ", "8192"])
+def test_context_token_setting(value: str) -> None:
+    """Reject invalid budgets and treat blank overrides as unset."""
+    env: dict[str, str] = {
+        "TASKMASTER_MODEL_API_KEY": SECRET_VALUE, "TASKMASTER_MODEL": MODEL,
+        "TASKMASTER_MODEL_BASE_URL": BASE_URL, "TASKMASTER_MODEL_CONTEXT_TOKENS": value,
+    }
+    if value in (" ", "8192"):
+        assert load_settings(env).context_tokens == (None if value == " " else 8192)
+    else:
+        with pytest.raises(ModelFailure) as raised:
+            load_settings(env)
+        assert raised.value.category == ErrorCategory.VALIDATION
 
 
 def test_load_settings_reads_overrides() -> None:

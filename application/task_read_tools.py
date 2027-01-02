@@ -237,6 +237,11 @@ class TaskReadTools:
     def __init__(self, source: ScopedTaskSource) -> None:
         self._source: ScopedTaskSource = source
 
+    def visible_sources(self, groups: dict[str, set[int]]) -> set[tuple[str, int]]:
+        """Check saved source IDs without fetching their contents; e.g. visible_sources({'task': {9}})."""
+        check = getattr(self._source, "visible_sources", None)
+        return check(groups) if check is not None else set()
+
     def read_task_card(self) -> tuple[ReadStatus, TaskCard | None]:
         """Return the scoped card, or a non-disclosing unavailable status."""
         status, card = self._source.card()

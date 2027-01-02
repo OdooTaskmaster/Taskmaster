@@ -111,11 +111,13 @@ test("choosing a recipient saves in place and reports only confirmed success", a
     assert.equal(recipient.disabled, false);
 });
 
-test("answer precedes collapsed history and visible dates are formatted", () => {
+test("chronological exchanges are visible below the form with an access fallback", () => {
     const detail = readFileSync(join(__dirname, "../views/risk_detail.xml"), "utf8");
     const summary = readFileSync(join(__dirname, "../views/risk_summary.xml"), "utf8");
-    assert.ok(detail.indexOf("risk-analysis-answer") < detail.indexOf("risk-dialogue-history"));
-    assert.match(detail, /<details t-if="history_turns"/);
+    assert.ok(detail.indexOf('id="risk-analyze"') < detail.indexOf("risk-dialogue-history"));
+    assert.match(detail, /<article t-foreach="history_turns"/);
+    assert.doesNotMatch(detail, /<details t-if="history_turns"|Открыть последний диалог/);
+    assert.match(detail, /не удалось подтвердить права на источники/);
     assert.doesNotMatch(detail + summary, /t-out="(?:row.deadline|historical_deadline|current_deadline)\.isoformat\(\)"/);
     assert.match(detail, /Выжимка не получена/);
     assert.match(detail, /Проверенный ответ не получен/);
