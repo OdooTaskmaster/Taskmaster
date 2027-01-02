@@ -413,6 +413,23 @@ class SQLiteDialogueStore:
             ).fetchone()
             return None if row is None else self._dialogue(row)
 
+    def list_task_dialogues(self, scope: DialogueScope, *, now: datetime) -> tuple[Dialogue, ...]:
+        """List live chats for the same owner, project, task and ordered companies across summaries.
+
+        For example, store.list_task_dialogues(scope, now=now) returns newest chats first.
+        Each chat retains its original result ID for turn reads and writes.
+        """
+        checked: DialogueScope = self._require_scope(scope)
+        now_text: str = self._time_text(self._aware_time(now, "clock"))
+        with self._connection() as connection:
+            rows: list[sqlite3.Row] = connection.execute(
+                """SELECT * FROM dialogue WHERE owner_id = ? AND project_id = ? AND task_id = ?
+                   AND company_ids = ? AND expires_at > ? ORDER BY created_at DESC, rowid DESC""",
+                (checked.owner_id, checked.project_id, checked.task_id,
+                 json.dumps(list(checked.company_ids)), now_text),
+            ).fetchall()
+            return tuple(self._dialogue(row) for row in rows)
+
     def add_question(self, dialogue_id: str, scope: DialogueScope, *, question: str,
                      now: datetime, ttl: timedelta) -> DialogueTurn:
         """Append an immutable accepted question before analysis starts.

@@ -488,6 +488,83 @@ def test_dialogue_keeps_failed_question_and_hides_unverified_answer(
     assert (prior.question, prior.answer) == ("What changed?", None)
 
 
+def test_chat_creation_and_switching_across_saved_summaries(
+    risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep model context in the chosen chat while taking the risk signal from the displayed summary."""
+    monkeypatch.setenv("TASKMASTER_ENABLE_RISK_ANALYSIS", "1")
+    risk_case.env.companies.ids = [3, 1]
+    monkeypatch.setattr(controller, "_try_sync_slot", Mock(return_value=True))
+    controller.request.redirect = Mock(side_effect=lambda url, **_options: SimpleNamespace(location=url, headers={}))
+    gate: Mock = Mock()
+    prepared: Mock = Mock(return_value=controller.PreparedRiskAnalysis(
+        controller.PrepareStatus.READY, Mock(), gate, risk_case.saved, risk_case.saved.summary.rows[0],
+    ))
+    monkeypatch.setattr(controller, "prepare_risk_analysis", prepared)
+    monkeypatch.setattr(controller, "load_settings", Mock())
+    monkeypatch.setattr(controller, "OpenAICompatibleModelAdapter", Mock())
+    model: Mock = Mock()
+    monkeypatch.setattr(controller, "RiskAnalysisModel", model)
+    graph: Mock = Mock(return_value=controller.RiskAnalysis(controller.AnalysisStatus.FAILED))
+    monkeypatch.setattr(controller, "analyze_risk", graph)
+    old_key: str = risk_case.saved.result_id
+    latest_key: str = risk_case.latest.result_id
+
+    _, first, _ = risk_case.routes.risk_analysis(4, 9, result_id=old_key, question="Первый чат")
+    first_id: str = first["dialogue_id"]
+    graph.reset_mock()
+    controller._try_sync_slot.reset_mock()
+    created = risk_case.routes.create_dialogue(4, 9, result_id=latest_key, expanded="1")
+    query: dict[str, str] = {key: values[0] for key, values in parse_qs(urlsplit(created.location).query).items()}
+    second_id: str = query["dialogue_id"]
+    assert second_id != first_id
+    assert query == {"result_id": latest_key, "expanded": "1", "dialogue_id": second_id}
+    controller.request.redirect.assert_called_once_with(created.location, code=303)
+
+    for _ in range(2):
+        _, empty, _ = risk_case.routes.risk_detail(4, 9, **query)
+        assert empty["dialogue_id"] == second_id and empty["history_turns"] == []
+        assert not empty["analysis_failed"]
+        first_link_query: dict[str, list[str]] = parse_qs(urlsplit(empty["dialogue_links"][1][1]).query)
+        assert first_link_query == {"result_id": [latest_key], "expanded": ["1"], "dialogue_id": [first_id]}
+        assert [chat.dialogue_id for chat, _ in empty["dialogue_links"]] == [second_id, first_id]
+    graph.assert_not_called()
+    controller._try_sync_slot.assert_not_called()
+
+    risk_case.routes.risk_analysis(4, 9, result_id=latest_key, dialogue_id=second_id, question="Второй чат")
+    assert model.call_args.kwargs["history"] == ()
+    _, continued, _ = risk_case.routes.risk_analysis(
+        4, 9, result_id=latest_key, dialogue_id=first_id, question="Продолжение",
+    )
+    assert [turn.question for turn in model.call_args.kwargs["history"]] == ["Первый чат"]
+    assert prepared.call_args.kwargs["result_id"] == latest_key
+    assert continued["history_turns"] == [("Первый чат", None), ("Продолжение", None)]
+    _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=latest_key)
+    assert reopened["dialogue_id"] == second_id and reopened["history_turns"] == [("Второй чат", None)]
+
+    graph.reset_mock()
+    storage = controller.SQLiteDialogueStore(controller.state_path("qa").with_suffix(".dialogue.sqlite3"))
+    now: datetime = datetime.now(UTC)
+    foreign = storage.start_dialogue(controller.DialogueScope(11, 4, 9, latest_key, (3, 1)),
+                                     now=now, ttl=timedelta(days=1))
+    expired = storage.start_dialogue(controller.DialogueScope(7, 4, 9, old_key, (3, 1)),
+                                     now=now - timedelta(days=1), ttl=timedelta(days=1))
+    _, reopened, _ = risk_case.routes.risk_detail(4, 9, result_id=latest_key)
+    assert [chat.dialogue_id for chat, _ in reopened["dialogue_links"]] == [second_id, first_id]
+    for unavailable in (foreign, expired):
+        _, denied = risk_case.routes.risk_detail(4, 9, result_id=latest_key, dialogue_id=unavailable.dialogue_id)
+        assert denied["status"] == 404
+    _, denied = risk_case.routes.risk_detail(4, 10, result_id=latest_key, dialogue_id=first_id)
+    assert denied["status"] == 404
+    risk_case.env.companies.ids = [1, 3]
+    _, denied = risk_case.routes.risk_analysis(4, 9, result_id=latest_key, dialogue_id=first_id, question="Чужой чат")
+    assert denied["status"] == 404
+    gate.check_scope.return_value = False
+    _, denied = risk_case.routes.create_dialogue(4, 9, result_id=latest_key)
+    assert denied["status"] == 404
+    graph.assert_not_called()
+
+
 def test_model_receives_latest_ten_turns_but_card_keeps_full_history(
     risk_case: SimpleNamespace, controller: ModuleType, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

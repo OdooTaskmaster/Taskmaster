@@ -351,6 +351,15 @@ class SummaryController(Controller):
         return self._show_risk_detail(project_id, task_id, result_id, expanded,
                                       question=question.strip(), dialogue_id=dialogue_id)
 
+    @route(_DETAIL + "/dialogues", type="http", auth="user", methods=["POST"], csrf=True)
+    def create_dialogue(self, project_id: int, task_id: int, result_id: str = "",
+                        expanded: str = "", **_form: str) -> Response:
+        """Create an empty chat for an authorized card, then redirect to it without calling the model.
+
+        Example: POST result_id=<id> with a CSRF token returns 303 to the selected chat.
+        """
+        return self._show_risk_detail(project_id, task_id, result_id, expanded, new_dialogue=True)
+
     @route(_DETAIL + "/recipient", type="http", auth="user", methods=["POST"], csrf=True)
     def select_recipient(self, project_id: int, task_id: int, result_id: str = "", expanded: str = "",
                          recipient_id: str = "", autosave: str = "", dialogue_id: str = "", **_form: str) -> Response:
@@ -364,6 +373,7 @@ class SummaryController(Controller):
 
     def _show_risk_detail(self, project_id: int, task_id: int, result_id: str, expanded: str,
                           *, question: str | None = None, dialogue_id: str = "", recover_dialogue: bool = False,
+                          new_dialogue: bool = False,
                           recipient_choice: str | None = None, recipient_autosave: bool = False) -> Response:
         """Render an authorized saved risk, optionally with analysis or a dialogue.
 
@@ -460,25 +470,30 @@ class SummaryController(Controller):
             current_deadline = current_deadline.astimezone(UTC)
         analysis: RiskAnalysis | None = None
         analysis_enabled: bool = environ.get("TASKMASTER_ENABLE_RISK_ANALYSIS") == "1"
-        if not analysis_enabled and question is None:
+        if not analysis_enabled:
+            if new_dialogue:
+                return not_found()
             dialogue_id, recover_dialogue = "", False
-        if analysis_enabled and question is None and not dialogue_id and not recover_dialogue:
-            path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
-            if path.is_file():
-                try:
-                    latest: Dialogue | None = SQLiteDialogueStore(path, read_only=True).latest_dialogue(
-                        DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids)),
-                        now=datetime.now(UTC),
-                    )
-                    if latest is not None:
-                        dialogue_id = latest.dialogue_id
-                except (ValueError, StateStoreError, StateConflict):
-                    pass
+        detail_url: str = f"{_MENU}/{project_id}/tasks/{task_id}"
+        detail_query: dict[str, str] = {"result_id": result_id, "expanded": "1" if expanded == "1" else "0"}
+        task_dialogues: tuple[Dialogue, ...] = ()
         dialogue_open: bool = False
         analysis_failed: bool = False
         history_incomplete: bool = False
         visible_turns: list[tuple[str, str | None]] = []
-        if (question is not None or dialogue_id or recover_dialogue) and store is not None:
+        if analysis_enabled:
+            path: Path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
+            try:
+                scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
+                if path.is_file() and not new_dialogue:
+                    task_dialogues = SQLiteDialogueStore(path, read_only=True).list_task_dialogues(
+                        scope, now=datetime.now(UTC),
+                    )
+            except (ValueError, StateStoreError):
+                return request.make_response("Не удалось загрузить список чатов.", status=503, headers=_HEADERS)
+            if not dialogue_id and question is None and task_dialogues:
+                dialogue_id = task_dialogues[0].dialogue_id
+        if (question is not None or dialogue_id or recover_dialogue or new_dialogue) and store is not None:
             try:
                 if not analysis_enabled:
                     return not_found()
@@ -493,26 +508,32 @@ class SummaryController(Controller):
                 if (prepared.status is PrepareStatus.READY and prepared.run is not None and prepared.gate is not None
                         and prepared.snapshot is not None and prepared.row is not None):
                     gate: TaskResultRelease = prepared.gate
-                    path = state_path(env.cr.dbname).with_suffix(".dialogue.sqlite3")
                     window: int = dialogue_window()
                     ttl: timedelta = dialogue_retention()
-                    scope: DialogueScope = DialogueScope(env.uid, project_id, task_id, result_id, tuple(env.companies.ids))
                     now: datetime = datetime.now(UTC)
-                    if question is None and not path.is_file():
+                    if (question is not None or new_dialogue) and not gate.check_scope():
                         return not_found()
-                    if question is not None and not gate.check_scope():
-                        return not_found()
-                    dialogues: SQLiteDialogueStore = SQLiteDialogueStore(path, read_only=question is None)
-                    dialogue: Dialogue | None
+                    dialogue: Dialogue | None = None
                     if dialogue_id:
-                        dialogue = dialogues.get_dialogue(dialogue_id, scope, now=now) if len(dialogue_id) == 36 else None
+                        dialogue = next((item for item in task_dialogues if item.dialogue_id == dialogue_id), None)
+                        if dialogue is None or dialogue.expires_at <= now:
+                            return not_found()
                     elif recover_dialogue:
-                        dialogue = dialogues.latest_dialogue(scope, now=now)
+                        return not_found()
+                    dialogues: SQLiteDialogueStore = SQLiteDialogueStore(
+                        path, read_only=question is None and not new_dialogue,
+                    )
+                    if dialogue is not None:
+                        scope = dialogue.scope
                     else:
                         dialogue = dialogues.start_dialogue(scope, now=now, ttl=ttl)
-                    if dialogue is None:
-                        return not_found()
+                        task_dialogues = (dialogue, *task_dialogues)
                     dialogue_id = dialogue.dialogue_id
+                    if new_dialogue:
+                        query: str = urlencode({**detail_query, "dialogue_id": dialogue_id})
+                        response: Response = request.redirect(f"{detail_url}?{query}", code=303)
+                        response.headers.update(_HEADERS)
+                        return response
                     dialogue_expires_at: datetime = dialogue.expires_at
                     dialogue_open = True
                     if question is not None:
@@ -581,8 +602,8 @@ class SummaryController(Controller):
                 return request.make_response("Не удалось выполнить разбор риска.", status=503, headers=_HEADERS)
         if analysis is not None and analysis.explanation is not None:
             visible_turns.append((accepted.body, analysis.explanation.text))
-        elif question is None and dialogue_id:
-            analysis_failed = not visible_turns or not visible_turns[-1][1]
+        elif question is None and visible_turns:
+            analysis_failed = not visible_turns[-1][1]
         history_turns: list[tuple[str, str | None]] = [(q, _answer_text(a) if a else a) for q, a in visible_turns]
         return request.render(f"{_MODULE}.risk_detail", {
             "row": row, "checked_at": saved.checked_at.astimezone(UTC),
@@ -592,10 +613,14 @@ class SummaryController(Controller):
             "task_url": card.source, "summary_url": f"{_MENU}?{summary_query}",
             "risk_labels": _RISK_LABELS, "stylesheet": f"/{_MODULE}/static/src/css/risk_summary.css?v=2",
             "analysis_enabled": analysis_enabled,
-            "analysis_url": f"{_MENU}/{project_id}/tasks/{task_id}/analyze",
+            "analysis_url": f"{detail_url}/analyze", "new_dialogue_url": f"{detail_url}/dialogues",
             "analysis_result_id": result_id, "analysis_expanded": "1" if expanded == "1" else "0",
             "analysis": None if analysis is None else analysis.explanation,
             "analysis_failed": analysis_failed, "dialogue_id": dialogue_id,
+            "dialogue_links": [
+                (item, f"{detail_url}?{urlencode({**detail_query, 'dialogue_id': item.dialogue_id})}")
+                for item in task_dialogues
+            ],
             "history_incomplete": history_incomplete,
             "history_turns": history_turns,
             "display_date": _display_date,
